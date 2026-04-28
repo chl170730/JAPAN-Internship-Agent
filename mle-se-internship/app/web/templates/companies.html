@@ -1,0 +1,144 @@
+{% extends "layout.html" %}
+{% block content %}
+<section class="stats">
+  <article class="panel metric"><strong>{{ stats.source_count }}</strong>Confirmed sources</article>
+  <article class="panel metric"><strong>{{ stats.total_jobs }}</strong>Tracked jobs</article>
+  <article class="panel metric"><strong>{{ stats.open_jobs }}</strong>Open jobs</article>
+  <article class="panel metric"><strong>{{ stats.run_count }}</strong>Crawl runs</article>
+</section>
+
+<section class="panel">
+  <h2>Add Company</h2>
+  <p class="summary">输入公司名后，系统先用搜索 API 找候选官网/招聘页。你确认 URL 后，frontier crawler 才开始抓取并入库。</p>
+  <form class="filters" id="resolve-form">
+    <label>Company <input name="company" placeholder="e.g. NRI, Rakuten, Sony" required /></label>
+    <label>Mode
+      <select name="force">
+        <option value="false">Use confirmed cache</option>
+        <option value="true">Force new search</option>
+      </select>
+    </label>
+    <label>Resolve <button type="submit">Find Candidate URLs</button></label>
+  </form>
+  <p class="summary" id="resolve-feedback"></p>
+  <div id="candidate-list"></div>
+</section>
+
+<section class="panel" style="margin-top:18px;">
+  <h2>Pipeline</h2>
+  <p class="summary">{{ status.architecture }}</p>
+  <p class="summary">Search: {{ status.search_provider }} · LLM: {{ status.llm.model }} at {{ status.llm.base_url }}</p>
+  <p class="summary">Limits: depth {{ status.limits.max_depth }}, pages {{ status.limits.max_pages_per_company }}, links/page {{ status.limits.max_links_per_page }}, seconds/company {{ status.limits.max_seconds_per_company }}</p>
+  <button id="collect-button" class="secondary">Refresh All Confirmed Sources</button>
+  <p class="summary" id="collect-feedback"></p>
+</section>
+
+<section class="grid" style="margin-top:18px;">
+  {% for source in sources %}
+  <article class="card">
+    <h2>{{ source.canonical_company }}</h2>
+    <p class="summary"><a href="{{ source.start_url }}" target="_blank" rel="noreferrer">{{ source.start_url }}</a></p>
+    <span class="pill">{{ source.source_type }}</span>
+    <span class="pill">{{ "enabled" if source.enabled else "disabled" }}</span>
+    <span class="pill">confidence {{ "%.2f"|format(source.confidence) }}</span>
+    <p class="summary">{{ source.reason }}</p>
+    <p class="summary">Last checked: {{ source.last_checked_at or "Never" }}</p>
+    <button class="refresh-source" data-source-id="{{ source.id }}">Refresh</button>
+    <button class="toggle-source secondary" data-source-id="{{ source.id }}">{{ "Disable" if source.enabled else "Enable" }}</button>
+    <button class="delete-source warn" data-source-id="{{ source.id }}">Delete</button>
+    <p class="summary source-feedback" data-source-id="{{ source.id }}"></p>
+  </article>
+  {% endfor %}
+</section>
+
+<section class="panel" style="margin-top:18px;">
+  <h2>Recent Runs</h2>
+  {% for run in runs %}
+    <p class="summary">{{ run.canonical_company or "Unknown" }} · {{ run.outcome_status }} · {{ run.jobs_found }} jobs · {{ run.finished_at }}</p>
+  {% else %}
+    <p class="summary">No runs yet.</p>
+  {% endfor %}
+</section>
+
+<script>
+(() => {
+  const form = document.getElementById("resolve-form");
+  const feedback = document.getElementById("resolve-feedback");
+  const list = document.getElementById("candidate-list");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    list.innerHTML = "";
+    const formData = new FormData(form);
+    const body = { company: String(formData.get("company") || ""), force: String(formData.get("force")) === "true" };
+    feedback.textContent = "Searching candidate official recruiting URLs...";
+    const response = await fetch("/api/resolve", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+    const payload = await response.json();
+    if (!response.ok) { feedback.textContent = payload.detail || "Resolve failed."; return; }
+    const outcome = payload.outcome;
+    if (outcome.status === "already_confirmed") {
+      feedback.textContent = `Already confirmed: ${outcome.confirmed_start_url}`;
+      return;
+    }
+    feedback.textContent = `${outcome.candidates.length} candidate URL(s) found. Confirm one to crawl.`;
+    outcome.candidates.forEach((candidate, index) => {
+      const node = document.createElement("div");
+      node.className = "candidate";
+      node.innerHTML = `
+        <h3>${index + 1}. ${candidate.title || candidate.url}</h3>
+        <p class="summary"><a href="${candidate.url}" target="_blank" rel="noreferrer">${candidate.url}</a></p>
+        <p class="summary">${candidate.reason || ""}</p>
+        <span class="pill">${candidate.source_type}</span>
+        <span class="pill">confidence ${Number(candidate.confidence || 0).toFixed(2)}</span>
+        <button data-index="${index}">Confirm And Crawl</button>
+      `;
+      node.querySelector("button").addEventListener("click", async () => {
+        feedback.textContent = "Crawling confirmed source with bounded frontier...";
+        const confirmResponse = await fetch("/api/confirm", {
+          method:"POST",
+          headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({ session_id: outcome.session_id, candidate_index: index })
+        });
+        const confirmPayload = await confirmResponse.json();
+        if (!confirmResponse.ok) { feedback.textContent = confirmPayload.detail || "Confirm failed."; return; }
+        const result = confirmPayload.outcome;
+        feedback.textContent = `Done: ${result.status}, ${result.jobs.length} job(s), checked ${result.checked_urls.length} URL(s).`;
+        setTimeout(() => window.location.href = "/jobs", 900);
+      });
+      list.appendChild(node);
+    });
+  });
+
+  document.querySelectorAll(".refresh-source").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const id = button.dataset.sourceId;
+      const feedbackNode = document.querySelector(`.source-feedback[data-source-id="${id}"]`);
+      feedbackNode.textContent = "Refreshing...";
+      const response = await fetch(`/api/sources/${id}/refresh`, { method:"POST" });
+      const payload = await response.json();
+      feedbackNode.textContent = response.ok ? `${payload.outcome.status}: ${payload.outcome.jobs.length} job(s)` : (payload.detail || "Refresh failed.");
+    });
+  });
+  document.querySelectorAll(".toggle-source").forEach((button) => {
+    button.addEventListener("click", async () => {
+      await fetch(`/api/sources/${button.dataset.sourceId}/toggle`, { method:"POST" });
+      window.location.reload();
+    });
+  });
+  document.querySelectorAll(".delete-source").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (!confirm("Delete this source and its jobs?")) return;
+      await fetch(`/api/sources/${button.dataset.sourceId}`, { method:"DELETE" });
+      window.location.reload();
+    });
+  });
+  const collect = document.getElementById("collect-button");
+  collect.addEventListener("click", async () => {
+    const node = document.getElementById("collect-feedback");
+    node.textContent = "Refreshing all sources...";
+    const response = await fetch("/api/collect", { method:"POST" });
+    const payload = await response.json();
+    node.textContent = response.ok ? JSON.stringify(payload.result) : "Collect failed.";
+  });
+})();
+</script>
+{% endblock %}

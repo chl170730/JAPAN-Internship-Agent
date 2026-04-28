@@ -1,0 +1,23 @@
+[project]
+name = "japan-internship-frontier-agent"
+version = "0.1.0"
+description = "Search-assisted, LLM-guided frontier crawler for Japan SE/MLE/Agent internships."
+requires-python = ">=3.11"
+dependencies = [
+  "beautifulsoup4>=4.12.3",
+  "fastapi>=0.110.0",
+  "httpx>=0.27.0",
+  "jinja2>=3.1.4",
+  "pydantic>=2.7.0",
+  "uvicorn>=0.29.0",
+]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.45.0"]
+dev = ["pytest>=8.2.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]

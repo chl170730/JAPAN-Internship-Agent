@@ -1,0 +1,63 @@
+{% extends "layout.html" %}
+{% block content %}
+<section class="stats">
+  <article class="panel metric"><strong>{{ stats.total_jobs }}</strong>Total jobs</article>
+  <article class="panel metric"><strong>{{ stats.open_jobs }}</strong>Open jobs</article>
+  <article class="panel metric"><strong>{{ stats.unknown_jobs }}</strong>Unknown</article>
+  <article class="panel metric"><strong>{{ stats.source_count }}</strong>Sources</article>
+</section>
+
+<section class="panel">
+  <form class="filters" method="get" action="/jobs">
+    <label>Search <input name="q" value="{{ filters.q }}" placeholder="LLM, backend, machine learning..." /></label>
+    <label>Status
+      <select name="status">
+        <option value="">Any</option>
+        {% for item in ["open", "closed", "unknown"] %}
+        <option value="{{ item }}" {% if filters.status == item %}selected{% endif %}>{{ item }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Category
+      <select name="category">
+        <option value="">Any</option>
+        {% for item in ["SE", "MLE", "Agent", "Other"] %}
+        <option value="{{ item }}" {% if filters.category == item %}selected{% endif %}>{{ item }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Apply <button type="submit">Filter</button></label>
+  </form>
+</section>
+
+<section style="margin-top:18px;">
+  <table>
+    <thead>
+      <tr>
+        <th>Company</th>
+        <th>Role</th>
+        <th>Status</th>
+        <th>Skills / Requirements</th>
+        <th>Evidence</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for job in jobs %}
+      <tr>
+        <td>{{ job.company }}<br><span class="pill">{{ job.category }}</span></td>
+        <td>
+          <a href="{{ job.apply_url or job.source_url }}" target="_blank" rel="noreferrer">{{ job.title }}</a>
+          <p class="summary">{{ job.location }}</p>
+          <p class="summary">{{ job.summary }}</p>
+        </td>
+        <td><span class="pill">{{ job.status }}</span><br><span class="summary">confidence {{ "%.2f"|format(job.confidence) }}</span></td>
+        <td>{{ job.skills_requirements or "Unknown" }}</td>
+        <td><p class="summary">{{ job.evidence_text[:360] }}</p><a href="{{ job.source_url }}" target="_blank" rel="noreferrer">source</a></td>
+      </tr>
+    {% else %}
+      <tr><td colspan="5" class="summary">No jobs yet. Add a company from Companies and confirm one source URL.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

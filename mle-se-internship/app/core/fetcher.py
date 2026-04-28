@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+from urllib.parse import urldefrag
+
+import httpx
+from bs4 import BeautifulSoup
+
+from app.core.config import Settings, get_settings
+from app.core.models import ExtractedLink, FetchedPage
+from app.core.text_rules import clean_text
+from app.core.url_rules import normalize_url
+
+
+class PageFetcher:
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+
+    async def fetch(self, url: str) -> FetchedPage:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; JapanInternshipFrontierAgent/0.1)",
+            "Accept-Language": "ja,en-US;q=0.8,en;q=0.7",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.settings.fetch_timeout_seconds, follow_redirects=True, headers=headers) as client:
+                response = await client.get(url)
+            page = self._page_from_html(url, str(response.url), response.status_code, response.text)
+            if page.http_status in {401, 403, 429}:
+                page.status = "blocked"
+            if page.status == "ok" and self._needs_browser_fallback(page):
+                browser_page = await self._fetch_with_playwright(url)
+                if browser_page and len(browser_page.text) > len(page.text):
+                    return browser_page
+            return page
+        except Exception as exc:
+            return FetchedPage(url=url, final_url=url, status="fetch_failed", error=str(exc))
+
+    def _page_from_html(self, requested_url: str, final_url: str, http_status: int, html: str) -> FetchedPage:
+        soup = BeautifulSoup(html or "", "html.parser")
+        for tag in soup(["script", "style", "noscript", "svg"]):
+            tag.decompose()
+        title_node = soup.find("title")
+        title = title_node.get_text(" ", strip=True) if title_node else ""
+        text = clean_text(soup.get_text(" ", strip=True), 50000)
+        links = extract_links(html, final_url)
+        status = "ok"
+        lower = text.lower()
+        if "login" in lower and ("required" in lower or "sign in" in lower):
+            status = "login_required"
+        return FetchedPage(
+            url=requested_url,
+            final_url=final_url,
+            status=status,
+            http_status=http_status,
+            title=title,
+            text=text,
+            html=html,
+            links=links,
+        )
+
+    def _needs_browser_fallback(self, page: FetchedPage) -> bool:
+        lower = page.text.lower()
+        return page.status == "ok" and (
+            len(page.text) < 350
+            or "enable javascript" in lower
+            or "javascript is disabled" in lower
+            or ("loading" in lower and len(page.links) < 3)
+        )
+
+    async def _fetch_with_playwright(self, url: str) -> FetchedPage | None:
+        try:
+            from playwright.async_api import async_playwright
+        except Exception:
+            return None
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.goto(url, wait_until="networkidle", timeout=int(self.settings.fetch_timeout_seconds * 1000))
+                html = await page.content()
+                final_url = page.url
+                await browser.close()
+            return self._page_from_html(url, final_url, 200, html)
+        except Exception:
+            return None
+
+
+def extract_links(html: str, base_url: str) -> list[ExtractedLink]:
+    soup = BeautifulSoup(html or "", "html.parser")
+    unique: dict[str, ExtractedLink] = {}
+    for anchor in soup.find_all("a"):
+        href = anchor.get("href", "")
+        url = normalize_url(urldefrag(href)[0], base_url)
+        if not url:
+            continue
+        text = clean_text(anchor.get_text(" ", strip=True), 160)
+        if url not in unique or (text and not unique[url].text):
+            unique[url] = ExtractedLink(url=url, text=text)
+    return list(unique.values())
