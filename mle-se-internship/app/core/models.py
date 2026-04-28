@@ -129,6 +129,56 @@ class JobOpening(BaseModel):
     confidence: float = 0.0
 
 
+class PageVisitTrace(BaseModel):
+    url: str
+    final_url: str = ""
+    parent_url: str | None = None
+    depth: int = 0
+    priority: float = 0.0
+    fetch_status: str = ""
+    http_status: int = 0
+    page_type: str = ""
+    recommended_action: str = ""
+    should_continue: bool = False
+    confidence: float = 0.0
+    evidence_text: str = ""
+    error: str = ""
+
+
+class LinkDecisionTrace(BaseModel):
+    from_url: str
+    to_url: str
+    link_text: str = ""
+    score: float = 0.0
+    accepted: bool = False
+    reason: str = ""
+    depth: int = 0
+
+
+class JobCandidateTrace(BaseModel):
+    source_url: str
+    title: str = ""
+    category: str = ""
+    status: str = ""
+    accepted: bool = False
+    rejection_reasons: list[str] = Field(default_factory=list)
+    evidence_text: str = ""
+    confidence: float = 0.0
+
+
+class RunDebugReport(BaseModel):
+    why_no_jobs: str = ""
+    page_visits: list[PageVisitTrace] = Field(default_factory=list)
+    link_decisions: list[LinkDecisionTrace] = Field(default_factory=list)
+    job_candidates: list[JobCandidateTrace] = Field(default_factory=list)
+    open_signals: list[str] = Field(default_factory=list)
+    close_signals: list[str] = Field(default_factory=list)
+    frontier_left: list[CrawlCandidate] = Field(default_factory=list)
+    checked_urls: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    verifier_notes: list[str] = Field(default_factory=list)
+
+
 class SearchOutcome(BaseModel):
     company: str
     status: OutcomeStatus
@@ -139,11 +189,12 @@ class SearchOutcome(BaseModel):
     frontier: list[CrawlCandidate] = Field(default_factory=list)
     confidence: float = 0.0
     errors: list[str] = Field(default_factory=list)
+    debug_report: RunDebugReport = Field(default_factory=RunDebugReport)
 
 
 class PipelineStatus(BaseModel):
     name: str = "search-assisted-frontier-agent"
-    architecture: str = "Search API + human confirmation + bounded priority frontier + LLM structured decisions"
+    architecture: str = "Search API + human confirmation + bounded priority frontier + LLM structured decisions + evidence verifier + debug reporter"
     llm_model: str
     llm_base_url: str
     search_provider: str

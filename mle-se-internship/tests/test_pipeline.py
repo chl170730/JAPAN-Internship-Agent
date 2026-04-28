@@ -96,4 +96,15 @@ async def _run_resolve_confirm_and_crawl(tmp_path) -> None:
     assert source_id > 0
     assert outcome.status == "found_openings"
     assert outcome.jobs[0].title == "Software Engineer Internship"
+    assert outcome.debug_report.page_visits
+    assert outcome.debug_report.link_decisions
+    assert outcome.debug_report.job_candidates[0].accepted
     assert db.stats()["total_jobs"] == 1
+
+    runs = db.recent_runs(limit=1)
+    assert runs[0]["page_visit_count"] == 2
+    assert runs[0]["job_candidate_count"] == 1
+    debug_run = db.get_run(runs[0]["id"])
+    assert debug_run is not None
+    assert debug_run["debug"]["why_no_jobs"].startswith("Found 1 verified")
+    assert len(debug_run["page_visits"]) == 2

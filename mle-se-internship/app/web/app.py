@@ -70,6 +70,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
             },
         )
 
+    @app.get("/runs/{run_id}", response_class=HTMLResponse)
+    def run_detail(request: Request, run_id: int) -> HTMLResponse:
+        run = db.get_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="run not found")
+        return templates.TemplateResponse(request, "run.html", {"request": request, "run": run})
+
     @app.post("/api/resolve")
     async def resolve(payload: ResolvePayload) -> dict[str, object]:
         pipeline = InternshipSearchPipeline(db, settings)

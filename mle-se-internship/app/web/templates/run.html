@@ -1,0 +1,143 @@
+{% extends "layout.html" %}
+{% block content %}
+<section class="panel">
+  <h2>Run #{{ run.id }}</h2>
+  <p class="summary">
+    {{ run.canonical_company or "Unknown source" }} · {{ run.outcome_status }} · {{ run.jobs_found }} job(s) · confidence {{ "%.2f"|format(run.confidence) }}
+  </p>
+  <p class="summary"><a href="{{ run.start_url }}" target="_blank" rel="noreferrer">{{ run.start_url }}</a></p>
+  <p>{{ run.debug.why_no_jobs }}</p>
+</section>
+
+<section class="grid" style="margin-top:18px;">
+  <article class="panel">
+    <h2>Open Signals</h2>
+    {% for signal in run.debug.open_signals %}
+      <p class="summary">{{ signal }}</p>
+    {% else %}
+      <p class="summary">No explicit open/apply signal recorded.</p>
+    {% endfor %}
+  </article>
+  <article class="panel">
+    <h2>Close Signals</h2>
+    {% for signal in run.debug.close_signals %}
+      <p class="summary">{{ signal }}</p>
+    {% else %}
+      <p class="summary">No explicit closed/expired signal recorded.</p>
+    {% endfor %}
+  </article>
+  <article class="panel">
+    <h2>Verifier Notes</h2>
+    {% for note in run.debug.verifier_notes %}
+      <span class="pill">{{ note }}</span>
+    {% else %}
+      <p class="summary">No verifier rejection notes.</p>
+    {% endfor %}
+  </article>
+</section>
+
+<section class="panel" style="margin-top:18px;">
+  <h2>Page Visits</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Depth</th>
+        <th>Page</th>
+        <th>Classification</th>
+        <th>Evidence</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for visit in run.page_visits %}
+      <tr>
+        <td>{{ visit.depth }}<br><span class="pill">{{ "%.2f"|format(visit.priority) }}</span></td>
+        <td>
+          <a href="{{ visit.final_url or visit.url }}" target="_blank" rel="noreferrer">{{ visit.final_url or visit.url }}</a>
+          <p class="summary mono">{{ visit.parent_url or "" }}</p>
+        </td>
+        <td>
+          <span class="pill">{{ visit.fetch_status }}</span>
+          <span class="pill">{{ visit.page_type or "not classified" }}</span>
+          <span class="pill">{{ visit.recommended_action or "none" }}</span>
+          <p class="summary">confidence {{ "%.2f"|format(visit.confidence) }}</p>
+        </td>
+        <td><p class="summary">{{ visit.evidence_text[:420] or visit.error }}</p></td>
+      </tr>
+    {% else %}
+      <tr><td colspan="4" class="summary">No page trace was recorded.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel" style="margin-top:18px;">
+  <h2>Job Candidates</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Title</th>
+        <th>Category</th>
+        <th>Reasons</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for candidate in run.job_candidates %}
+      <tr>
+        <td class="{{ 'ok' if candidate.accepted else 'bad' }}">{{ "accepted" if candidate.accepted else "rejected" }}</td>
+        <td>
+          <a href="{{ candidate.source_url }}" target="_blank" rel="noreferrer">{{ candidate.title }}</a>
+          <p class="summary">{{ candidate.evidence_text[:320] }}</p>
+        </td>
+        <td><span class="pill">{{ candidate.category }}</span><span class="pill">{{ candidate.status }}</span></td>
+        <td>
+          {% for reason in candidate.rejection_reasons %}
+            <span class="pill">{{ reason }}</span>
+          {% endfor %}
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="4" class="summary">No job candidates were extracted from visited pages.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel" style="margin-top:18px;">
+  <h2>Link Decisions</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Score</th>
+        <th>Link</th>
+        <th>Reason</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for link in run.link_decisions %}
+      <tr>
+        <td class="{{ 'ok' if link.accepted else 'bad' }}">{{ "queued" if link.accepted else "skipped" }}</td>
+        <td>{{ "%.2f"|format(link.score) }}<br><span class="pill">depth {{ link.depth }}</span></td>
+        <td>
+          <a href="{{ link.to_url }}" target="_blank" rel="noreferrer">{{ link.link_text or link.to_url }}</a>
+          <p class="summary mono">{{ link.from_url }}</p>
+        </td>
+        <td><p class="summary">{{ link.reason }}</p></td>
+      </tr>
+    {% else %}
+      <tr><td colspan="4" class="summary">No link decisions were recorded.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel" style="margin-top:18px;">
+  <h2>Errors</h2>
+  {% for error in run.errors %}
+    <p class="summary">{{ error }}</p>
+  {% else %}
+    <p class="summary">No runtime errors.</p>
+  {% endfor %}
+</section>
+{% endblock %}

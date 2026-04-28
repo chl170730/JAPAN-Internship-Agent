@@ -12,13 +12,19 @@ from app.core.company_hints import company_hint_candidates
 from app.core.models import (
     CrawlCandidate,
     EvidenceItem,
+    FetchedPage,
+    JobCandidateTrace,
+    LinkDecisionTrace,
+    PageVisitTrace,
     ResolveOutcome,
+    RunDebugReport,
     SearchOutcome,
     SourceCandidate,
 )
 from app.core.search import SearchClient, SearchUnavailable
-from app.core.text_rules import CLOSED_TERMS, INTERNSHIP_TERMS, contains_any, has_japan_context
+from app.core.text_rules import CLOSED_TERMS, OPEN_TERMS, contains_any
 from app.core.url_rules import is_same_site_or_allowed, normalize_url
+from app.core.verifier import EvidenceVerifier
 
 
 class InternshipSearchPipeline:
@@ -29,12 +35,14 @@ class InternshipSearchPipeline:
         decisions: DecisionEngine | None = None,
         search_client: SearchClient | None = None,
         fetcher: PageFetcher | None = None,
+        verifier: EvidenceVerifier | None = None,
     ) -> None:
         self.db = db
         self.settings = settings or get_settings()
         self.decisions = decisions or DecisionEngine(self.settings)
         self.search_client = search_client or SearchClient(self.settings)
         self.fetcher = fetcher or PageFetcher(self.settings)
+        self.verifier = verifier or EvidenceVerifier()
 
     async def resolve_company(self, company_query: str, force: bool = False) -> ResolveOutcome:
         company_query = company_query.strip()
@@ -132,6 +140,10 @@ class InternshipSearchPipeline:
         jobs = []
         evidence: list[EvidenceItem] = []
         errors: list[str] = []
+        page_visits: list[PageVisitTrace] = []
+        link_decisions: list[LinkDecisionTrace] = []
+        job_candidates: list[JobCandidateTrace] = []
+        verifier_notes: list[str] = []
         started_at = datetime.now(tz=UTC)
 
         while not frontier.empty() and len(visited) < self.settings.max_pages_per_company:
@@ -150,21 +162,37 @@ class InternshipSearchPipeline:
             checked_urls.append(normalized)
             page = await self.fetcher.fetch(normalized)
             if page.status in {"fetch_failed", "blocked", "login_required"}:
+                page_visits.append(_page_visit_trace(candidate, page))
                 evidence.append(EvidenceItem(url=normalized, text=page.error or page.status, kind=page.status))
                 errors.append(f"{normalized}: {page.status}")
                 continue
 
             classification = await self.decisions.classify_page(company, page)
+            page_visits.append(_page_visit_trace(candidate, page, classification))
             if classification.evidence_text:
                 evidence.append(EvidenceItem(url=page.final_url, text=classification.evidence_text, kind=classification.page_type))
 
             if classification.recommended_action == "extract_jobs" or classification.page_type in {"job_detail", "job_list"}:
                 extracted = await self.decisions.extract_jobs(company, page)
                 for job in extracted:
-                    if _is_valid_extracted_job(job, page.final_url, start_url):
-                        jobs.append(job)
+                    verification = self.verifier.verify(job, page, start_url)
+                    job_candidates.append(
+                        JobCandidateTrace(
+                            source_url=verification.job.source_url or page.final_url,
+                            title=verification.job.title,
+                            category=verification.job.category,
+                            status=verification.job.status,
+                            accepted=verification.accepted,
+                            rejection_reasons=verification.reasons,
+                            evidence_text=verification.job.evidence_text,
+                            confidence=verification.job.confidence,
+                        )
+                    )
+                    verifier_notes.extend(verification.reasons)
+                    if verification.accepted:
+                        jobs.append(verification.job)
                     else:
-                        errors.append(f"Rejected extracted job candidate from {page.final_url}: {job.title}")
+                        errors.append(f"Rejected extracted job candidate from {page.final_url}: {job.title} ({'; '.join(verification.reasons)})")
                 if extracted and classification.page_type == "job_detail":
                     continue
 
@@ -176,30 +204,55 @@ class InternshipSearchPipeline:
                 continue
 
             selected = await self.decisions.select_links(company, page, page.links)
+            selected_urls: set[str] = set()
             next_candidates = []
             for link in selected:
                 url = normalize_url(link.url, page.final_url)
-                if not url or url in visited:
-                    continue
-                if not is_same_site_or_allowed(url, start_url, self.settings.allowed_external_domains):
+                selected_urls.add(url or link.url)
+                link_text = _link_text_for_url(page, url or link.url)
+                accepted = True
+                rejection_reason = ""
+                if not url:
+                    accepted = False
+                    rejection_reason = "invalid URL"
+                elif url in visited:
+                    accepted = False
+                    rejection_reason = "already visited"
+                elif not is_same_site_or_allowed(url, start_url, self.settings.allowed_external_domains):
+                    accepted = False
+                    rejection_reason = "outside confirmed site or allowed ATS domains"
+                link_decisions.append(
+                    LinkDecisionTrace(
+                        from_url=page.final_url,
+                        to_url=url or link.url,
+                        link_text=link_text,
+                        score=link.score,
+                        accepted=accepted,
+                        reason=rejection_reason or link.reason,
+                        depth=candidate.depth + 1,
+                    )
+                )
+                if not accepted:
                     continue
                 next_candidates.append(
                     CrawlCandidate(
                         url=url,
                         parent_url=page.final_url,
-                        link_text="",
+                        link_text=link_text,
                         depth=candidate.depth + 1,
                         priority=link.score,
                         reason=link.reason,
                     )
                 )
+            link_decisions.extend(_unselected_interesting_link_traces(page, selected_urls, candidate.depth + 1, self.settings.max_links_per_page))
             frontier.extend(next_candidates)
 
         deduped_jobs = _dedupe_jobs(jobs)
+        frontier_left = frontier.snapshot()
         if deduped_jobs:
             status = "found_openings"
             confidence = max(job.confidence for job in deduped_jobs)
-        elif _has_strong_no_opening_evidence(evidence) and not frontier.snapshot():
+        elif _has_strong_no_opening_evidence(evidence) and not frontier_left:
             status = "no_openings_found"
             confidence = 0.78
         elif checked_urls:
@@ -210,6 +263,18 @@ class InternshipSearchPipeline:
             confidence = 0.35
         if datetime.now(tz=UTC) < started_at:
             errors.append("clock skew detected")
+        debug_report = RunDebugReport(
+            why_no_jobs=_explain_outcome(status, deduped_jobs, evidence, frontier_left, job_candidates, page_visits),
+            page_visits=page_visits,
+            link_decisions=link_decisions[:300],
+            job_candidates=job_candidates,
+            open_signals=_signal_snippets(evidence, OPEN_TERMS),
+            close_signals=_signal_snippets(evidence, CLOSED_TERMS),
+            frontier_left=frontier_left,
+            checked_urls=checked_urls,
+            errors=[*errors, *self.decisions.notes],
+            verifier_notes=_dedupe_strings(verifier_notes)[:80],
+        )
         return SearchOutcome(
             company=company,
             status=status,
@@ -217,9 +282,10 @@ class InternshipSearchPipeline:
             checked_urls=checked_urls,
             jobs=deduped_jobs,
             evidence=evidence[:40],
-            frontier=frontier.snapshot(),
+            frontier=frontier_left,
             confidence=confidence,
             errors=[*errors, *self.decisions.notes],
+            debug_report=debug_report,
         )
 
 
@@ -227,7 +293,7 @@ def pipeline_status(settings: Settings | None = None) -> dict[str, object]:
     settings = settings or get_settings()
     return {
         "name": "search-assisted-frontier-agent",
-        "architecture": "Search API + human-confirmed source + bounded priority frontier + LLM structured decisions",
+        "architecture": "Search API + human-confirmed source + bounded priority frontier + LLM structured decisions + deterministic evidence verifier + persisted debug reporter",
         "search_provider": settings.search_provider,
         "llm": {
             "base_url": settings.local_llm_base_url,
@@ -244,6 +310,8 @@ def pipeline_status(settings: Settings | None = None) -> dict[str, object]:
             "SELECT_NEXT_LINKS",
             "VISIT_NEXT_LINK",
             "EXTRACT_JOB_INFO",
+            "VERIFY_EVIDENCE",
+            "WRITE_DEBUG_REPORT",
             "SAVE_TO_DB",
             "DONE",
         ],
@@ -294,12 +362,8 @@ def _is_generic_company_head(value: str) -> bool:
 
 
 def _is_valid_extracted_job(job, page_url: str = "", start_url: str = "") -> bool:
-    text = f"{job.title} {job.location} {job.summary} {job.skills_requirements} {job.evidence_text}".lower()
-    if not contains_any(text, INTERNSHIP_TERMS):
-        return False
-    if not has_japan_context(text, [job.source_url, job.apply_url, page_url, start_url]):
-        return False
-    return job.category in {"SE", "MLE", "Agent"}
+    page = FetchedPage(url=page_url or job.source_url, final_url=page_url or job.source_url, title=job.title, text=job.evidence_text)
+    return EvidenceVerifier().verify(job, page, start_url).accepted
 
 
 def _dedupe_jobs(jobs):
@@ -316,3 +380,121 @@ def _dedupe_jobs(jobs):
 
 def _has_strong_no_opening_evidence(evidence: list[EvidenceItem]) -> bool:
     return any(item.kind == "no_openings" or contains_any(item.text, CLOSED_TERMS) for item in evidence)
+
+
+def _page_visit_trace(candidate: CrawlCandidate, page: FetchedPage, classification=None) -> PageVisitTrace:
+    return PageVisitTrace(
+        url=candidate.url,
+        final_url=page.final_url or candidate.url,
+        parent_url=candidate.parent_url,
+        depth=candidate.depth,
+        priority=candidate.priority,
+        fetch_status=page.status,
+        http_status=page.http_status,
+        page_type=getattr(classification, "page_type", ""),
+        recommended_action=getattr(classification, "recommended_action", ""),
+        should_continue=bool(getattr(classification, "should_continue", False)),
+        confidence=float(getattr(classification, "confidence", 0.0) or 0.0),
+        evidence_text=str(getattr(classification, "evidence_text", "") or page.error or "")[:800],
+        error=page.error,
+    )
+
+
+def _link_text_for_url(page: FetchedPage, url: str) -> str:
+    normalized = normalize_url(url, page.final_url)
+    for link in page.links:
+        if normalize_url(link.url, page.final_url) == normalized:
+            return link.text
+    return ""
+
+
+def _unselected_interesting_link_traces(
+    page: FetchedPage,
+    selected_urls: set[str],
+    depth: int,
+    limit: int,
+) -> list[LinkDecisionTrace]:
+    traces: list[LinkDecisionTrace] = []
+    interesting_terms = [
+        "career",
+        "careers",
+        "recruit",
+        "jobs",
+        "採用",
+        "新卒",
+        "インターン",
+        "intern",
+        "募集",
+        "エンジニア",
+    ]
+    for link in page.links:
+        if len(traces) >= limit:
+            break
+        url = normalize_url(link.url, page.final_url)
+        if not url or url in selected_urls:
+            continue
+        if not contains_any(f"{url} {link.text}", interesting_terms):
+            continue
+        traces.append(
+            LinkDecisionTrace(
+                from_url=page.final_url,
+                to_url=url,
+                link_text=link.text,
+                score=0.0,
+                accepted=False,
+                reason="not selected by link selector",
+                depth=depth,
+            )
+        )
+    return traces
+
+
+def _signal_snippets(evidence: list[EvidenceItem], terms: list[str]) -> list[str]:
+    snippets: list[str] = []
+    for item in evidence:
+        if not contains_any(item.text, terms):
+            continue
+        snippets.append(f"{item.url}: {_shorten(item.text, 220)}")
+    return _dedupe_strings(snippets)[:30]
+
+
+def _explain_outcome(
+    status: str,
+    jobs: list,
+    evidence: list[EvidenceItem],
+    frontier_left: list[CrawlCandidate],
+    job_candidates: list[JobCandidateTrace],
+    page_visits: list[PageVisitTrace],
+) -> str:
+    if jobs:
+        return f"Found {len(jobs)} verified target internship opening(s)."
+    rejected = [candidate for candidate in job_candidates if not candidate.accepted]
+    if rejected:
+        reasons = _dedupe_strings(reason for candidate in rejected for reason in candidate.rejection_reasons)
+        return "Candidate jobs were extracted but rejected by verifier: " + "; ".join(reasons[:8])
+    if status == "no_openings_found":
+        return "No verified openings remained after all queued links were checked; strong no-opening evidence was found."
+    if frontier_left:
+        return f"No verified jobs yet; {len(frontier_left)} candidate link(s) remained when crawl limits stopped the run."
+    if page_visits and all(visit.page_type in {"irrelevant", "login_required"} for visit in page_visits if visit.page_type):
+        return "Visited pages were classified as irrelevant or login-gated."
+    if _has_strong_no_opening_evidence(evidence):
+        return "Closed/no-opening signals were found, but evidence was not strong enough to mark the whole company as closed."
+    return "Crawler reached recruiting pages but did not extract a verified SE/MLE/Agent internship."
+
+
+def _dedupe_strings(items) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in items:
+        value = str(item).strip()
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        unique.append(value)
+    return unique
+
+
+def _shorten(text: str, max_chars: int) -> str:
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return text[:max_chars]

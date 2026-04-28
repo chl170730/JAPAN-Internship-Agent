@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 from datetime import date
 
 import uvicorn
@@ -23,6 +24,11 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("agent-status", help="Alias for status")
     subparsers.add_parser("graph-status", help="Compatibility alias; this project no longer uses ReAct as the main path")
     subparsers.add_parser("collect", help="Refresh all confirmed enabled sources")
+    runs = subparsers.add_parser("runs", help="Show recent crawl runs")
+    runs.add_argument("--limit", type=int, default=10)
+
+    debug_run = subparsers.add_parser("debug-run", help="Show a structured crawl debug report")
+    debug_run.add_argument("run_id", type=int)
 
     reset = subparsers.add_parser("reset-db", help="Clear all local database state")
     reset.add_argument("--confirm-clear-database", action="store_true")
@@ -62,6 +68,13 @@ def main() -> None:
         return
     if args.command in {"status", "agent-status", "graph-status"}:
         print(pipeline_status(settings))
+        return
+    if args.command == "runs":
+        print(json.dumps(db.recent_runs(limit=args.limit), ensure_ascii=False, indent=2))
+        return
+    if args.command == "debug-run":
+        run = db.get_run(args.run_id)
+        print(json.dumps(run or {"error": "run not found"}, ensure_ascii=False, indent=2))
         return
     if args.command == "reset-db":
         if not args.confirm_clear_database:

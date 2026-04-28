@@ -88,6 +88,59 @@ class Database:
                     jobs_found INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS crawl_page_visits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    final_url TEXT NOT NULL,
+                    parent_url TEXT,
+                    depth INTEGER NOT NULL,
+                    priority REAL NOT NULL,
+                    fetch_status TEXT NOT NULL,
+                    http_status INTEGER NOT NULL,
+                    page_type TEXT NOT NULL,
+                    recommended_action TEXT NOT NULL,
+                    should_continue INTEGER NOT NULL,
+                    confidence REAL NOT NULL,
+                    evidence_text TEXT NOT NULL,
+                    error TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS crawl_link_decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL,
+                    from_url TEXT NOT NULL,
+                    to_url TEXT NOT NULL,
+                    link_text TEXT NOT NULL,
+                    score REAL NOT NULL,
+                    accepted INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    depth INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS crawl_job_candidates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL,
+                    source_url TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    accepted INTEGER NOT NULL,
+                    rejection_reasons_json TEXT NOT NULL,
+                    evidence_text TEXT NOT NULL,
+                    confidence REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS crawl_debug_summaries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL UNIQUE,
+                    why_no_jobs TEXT NOT NULL,
+                    open_signals_json TEXT NOT NULL,
+                    close_signals_json TEXT NOT NULL,
+                    frontier_left_json TEXT NOT NULL,
+                    verifier_notes_json TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS job_status_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     job_id INTEGER NOT NULL,
@@ -95,11 +148,26 @@ class Database:
                     new_status TEXT NOT NULL,
                     changed_at TEXT NOT NULL
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_crawl_page_visits_run_id ON crawl_page_visits(run_id);
+                CREATE INDEX IF NOT EXISTS idx_crawl_link_decisions_run_id ON crawl_link_decisions(run_id);
+                CREATE INDEX IF NOT EXISTS idx_crawl_job_candidates_run_id ON crawl_job_candidates(run_id);
+                CREATE INDEX IF NOT EXISTS idx_crawl_runs_source_id ON crawl_runs(source_id);
                 """
             )
 
     def reset(self) -> dict[str, int]:
-        tables = ["job_status_events", "crawl_runs", "jobs", "confirmed_sources", "resolution_sessions"]
+        tables = [
+            "job_status_events",
+            "crawl_debug_summaries",
+            "crawl_job_candidates",
+            "crawl_link_decisions",
+            "crawl_page_visits",
+            "crawl_runs",
+            "jobs",
+            "confirmed_sources",
+            "resolution_sessions",
+        ]
         with self.connect() as conn:
             counts = {table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in tables}
             for table in tables:
@@ -291,7 +359,7 @@ class Database:
                             now,
                         ),
                     )
-            conn.execute(
+            cursor = conn.execute(
                 """
                 INSERT INTO crawl_runs
                 (source_id, started_at, finished_at, outcome_status, confidence, checked_urls_json, evidence_json, errors_json, jobs_found)
@@ -309,7 +377,89 @@ class Database:
                     len(outcome.jobs),
                 ),
             )
+            run_id = int(cursor.lastrowid)
+            self._save_debug_report(conn, run_id, outcome)
         return len(outcome.jobs)
+
+    def _save_debug_report(self, conn: sqlite3.Connection, run_id: int, outcome: SearchOutcome) -> None:
+        debug = outcome.debug_report
+        for visit in debug.page_visits:
+            conn.execute(
+                """
+                INSERT INTO crawl_page_visits
+                (run_id, url, final_url, parent_url, depth, priority, fetch_status, http_status,
+                 page_type, recommended_action, should_continue, confidence, evidence_text, error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    visit.url,
+                    visit.final_url,
+                    visit.parent_url,
+                    visit.depth,
+                    visit.priority,
+                    visit.fetch_status,
+                    visit.http_status,
+                    visit.page_type,
+                    visit.recommended_action,
+                    int(visit.should_continue),
+                    visit.confidence,
+                    visit.evidence_text,
+                    visit.error,
+                ),
+            )
+        for link in debug.link_decisions:
+            conn.execute(
+                """
+                INSERT INTO crawl_link_decisions
+                (run_id, from_url, to_url, link_text, score, accepted, reason, depth)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    link.from_url,
+                    link.to_url,
+                    link.link_text,
+                    link.score,
+                    int(link.accepted),
+                    link.reason,
+                    link.depth,
+                ),
+            )
+        for candidate in debug.job_candidates:
+            conn.execute(
+                """
+                INSERT INTO crawl_job_candidates
+                (run_id, source_url, title, category, status, accepted, rejection_reasons_json, evidence_text, confidence)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    candidate.source_url,
+                    candidate.title,
+                    candidate.category,
+                    candidate.status,
+                    int(candidate.accepted),
+                    json.dumps(candidate.rejection_reasons, ensure_ascii=False),
+                    candidate.evidence_text,
+                    candidate.confidence,
+                ),
+            )
+        conn.execute(
+            """
+            INSERT INTO crawl_debug_summaries
+            (run_id, why_no_jobs, open_signals_json, close_signals_json, frontier_left_json, verifier_notes_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                debug.why_no_jobs,
+                json.dumps(debug.open_signals, ensure_ascii=False),
+                json.dumps(debug.close_signals, ensure_ascii=False),
+                json.dumps([item.model_dump() for item in debug.frontier_left], ensure_ascii=False),
+                json.dumps(debug.verifier_notes, ensure_ascii=False),
+            ),
+        )
 
     def list_jobs(self, query: str = "", status: str = "", category: str = "", company: str = "") -> list[dict[str, object]]:
         clauses: list[str] = []
@@ -336,7 +486,11 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT r.*, s.canonical_company, s.start_url
+                SELECT r.*, s.canonical_company, s.start_url,
+                       (SELECT COUNT(*) FROM crawl_page_visits pv WHERE pv.run_id = r.id) AS page_visit_count,
+                       (SELECT COUNT(*) FROM crawl_link_decisions ld WHERE ld.run_id = r.id AND ld.accepted = 1) AS accepted_link_count,
+                       (SELECT COUNT(*) FROM crawl_job_candidates jc WHERE jc.run_id = r.id) AS job_candidate_count,
+                       (SELECT why_no_jobs FROM crawl_debug_summaries ds WHERE ds.run_id = r.id) AS why_no_jobs
                 FROM crawl_runs r
                 LEFT JOIN confirmed_sources s ON s.id = r.source_id
                 ORDER BY r.id DESC LIMIT ?
@@ -351,6 +505,46 @@ class Database:
             item["errors"] = json.loads(row["errors_json"])
             items.append(item)
         return items
+
+    def get_run(self, run_id: int) -> dict[str, object] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT r.*, s.canonical_company, s.start_url
+                FROM crawl_runs r
+                LEFT JOIN confirmed_sources s ON s.id = r.source_id
+                WHERE r.id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+            if not row:
+                return None
+            page_visits = conn.execute("SELECT * FROM crawl_page_visits WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+            link_decisions = conn.execute(
+                "SELECT * FROM crawl_link_decisions WHERE run_id = ? ORDER BY accepted DESC, score DESC, id LIMIT 500",
+                (run_id,),
+            ).fetchall()
+            job_candidates = conn.execute("SELECT * FROM crawl_job_candidates WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+            debug = conn.execute("SELECT * FROM crawl_debug_summaries WHERE run_id = ?", (run_id,)).fetchone()
+
+        item = dict(row)
+        item["checked_urls"] = json.loads(row["checked_urls_json"])
+        item["evidence"] = json.loads(row["evidence_json"])
+        item["errors"] = json.loads(row["errors_json"])
+        item["page_visits"] = [dict(visit) for visit in page_visits]
+        item["link_decisions"] = [dict(link) for link in link_decisions]
+        item["job_candidates"] = [_job_candidate_row(candidate) for candidate in job_candidates]
+        if debug:
+            item["debug"] = {
+                "why_no_jobs": debug["why_no_jobs"],
+                "open_signals": json.loads(debug["open_signals_json"]),
+                "close_signals": json.loads(debug["close_signals_json"]),
+                "frontier_left": json.loads(debug["frontier_left_json"]),
+                "verifier_notes": json.loads(debug["verifier_notes_json"]),
+            }
+        else:
+            item["debug"] = {"why_no_jobs": "", "open_signals": [], "close_signals": [], "frontier_left": [], "verifier_notes": []}
+        return item
 
     def stats(self) -> dict[str, object]:
         with self.connect() as conn:
@@ -380,4 +574,10 @@ def _job_key(job: JobOpening) -> str:
 def _job_row(row: sqlite3.Row) -> dict[str, object]:
     item = dict(row)
     item["tags"] = json.loads(row["tags_json"])
+    return item
+
+
+def _job_candidate_row(row: sqlite3.Row) -> dict[str, object]:
+    item = dict(row)
+    item["rejection_reasons"] = json.loads(row["rejection_reasons_json"])
     return item

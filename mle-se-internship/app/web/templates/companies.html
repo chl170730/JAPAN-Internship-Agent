@@ -51,10 +51,19 @@
   {% endfor %}
 </section>
 
-<section class="panel" style="margin-top:18px;">
+<section class="panel" id="runs" style="margin-top:18px;">
   <h2>Recent Runs</h2>
   {% for run in runs %}
-    <p class="summary">{{ run.canonical_company or "Unknown" }} · {{ run.outcome_status }} · {{ run.jobs_found }} jobs · {{ run.finished_at }}</p>
+    <p class="summary">
+      <a href="/runs/{{ run.id }}">Run #{{ run.id }}</a>
+      · {{ run.canonical_company or "Unknown" }}
+      · {{ run.outcome_status }}
+      · {{ run.jobs_found }} jobs
+      · {{ run.page_visit_count }} pages
+      · {{ run.job_candidate_count }} candidates
+      · {{ run.finished_at }}
+      <br>{{ run.why_no_jobs or "" }}
+    </p>
   {% else %}
     <p class="summary">No runs yet.</p>
   {% endfor %}

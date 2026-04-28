@@ -7,6 +7,8 @@
 - LLM 不直接点网页、不猜 selector、不控制 DOM。
 - 程序负责搜索、抓取、URL 队列、去重、深度限制和入库。
 - LLM 只在受控 JSON schema 内做四件事：生成搜索 query、排序候选 URL、选择下一批链接、分类/抽取页面。
+- 独立的 Evidence Verifier 会在入库前校验“日本 + 实习 + SE/MLE/Agent + 非关闭”证据。
+- 每次运行都会保存 Debug Report：访问了哪些页面、为什么选择/跳过链接、候选岗位为什么被接受/拒绝。
 - “没找到岗位”是合法业务结果，会返回 `no_openings_found`、`recruiting_page_found_but_no_specific_openings` 或 `unknown`，不是报错。
 
 ## Architecture
@@ -25,6 +27,8 @@ Frontend
      -> LLM link selection
      -> page classification
      -> job extraction
+     -> evidence verifier
+     -> debug reporter
   -> SQLite
   -> Frontend / report
 ```
@@ -67,6 +71,8 @@ python -m app.cli resolve "NRI"
 python -m app.cli confirm SESSION_ID CANDIDATE_INDEX
 python -m app.cli crawl-source SOURCE_ID
 python -m app.cli collect
+python -m app.cli runs
+python -m app.cli debug-run RUN_ID
 python -m app.cli report
 python -m app.cli serve --port 8013
 ```
@@ -77,7 +83,8 @@ Web flow:
 2. Input a company name.
 3. Confirm one official/company/ATS candidate URL.
 4. The crawler checks a bounded frontier and writes evidence-backed jobs to SQLite.
-5. Open `/jobs`.
+5. Open `/jobs` for verified positions.
+6. Open a run from `/companies#runs` when you need to debug why a company produced no jobs.
 
 ## Important Config
 

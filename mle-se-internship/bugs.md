@@ -387,6 +387,63 @@ python -m app.cli crawl-source 2
 
 - `test_business_only_internship_is_not_se_from_generic_development_words`
 
+## 16. 采集 agent 找不到岗位时缺少可诊断证据
+
+现象：
+
+- 用户只看到 `0 jobs` 或 `recruiting_page_found_but_no_specific_openings`。
+- 无法判断是搜索入口错了、frontier 没进去、页面分类错了、链接没选中、还是岗位候选被误拒绝。
+- 调试依赖人工重新抓页面和猜测代码分支，复发成本很高。
+
+原因：
+
+- 旧架构只有最终 outcome，没有把页面访问、链接选择、候选岗位验证过程结构化入库。
+- LLM 和 deterministic fallback 的职责边界虽然变清楚了，但没有一个独立 verifier/debug reporter 做产品级观测。
+
+当前修复：
+
+- 新增 `EvidenceVerifier`，在岗位入库前校验日本上下文、实习上下文、SE/MLE/Agent 分类、关闭信号和最低置信度。
+- 新增运行级 debug report，记录：
+  - page visits
+  - link decisions
+  - job candidate accept/reject reasons
+  - open/close signals
+  - frontier leftovers
+  - why_no_jobs
+- 新增 SQLite 追踪表：
+  - `crawl_page_visits`
+  - `crawl_link_decisions`
+  - `crawl_job_candidates`
+  - `crawl_debug_summaries`
+- 新增 CLI：
+
+```bash
+python -m app.cli runs
+python -m app.cli debug-run RUN_ID
+```
+
+- 新增网页运行详情页：
+
+```text
+/runs/{run_id}
+```
+
+验证：
+
+```bash
+pytest -q
+python -m app.cli crawl-source <source_id>
+python -m app.cli runs
+python -m app.cli debug-run <run_id>
+```
+
+相关测试：
+
+- `test_resolve_confirm_and_crawl`
+- `test_verifier_accepts_evidence_backed_open_japan_internship`
+- `test_verifier_rejects_closed_candidate_even_if_it_mentions_engineering`
+- `test_verifier_rejects_non_target_category`
+
 ## 快速排查命令
 
 ```bash
