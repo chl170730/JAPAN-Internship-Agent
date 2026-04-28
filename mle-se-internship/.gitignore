@@ -3,3 +3,6 @@ data/*.db
 reports/*.md
 __pycache__/
 .pytest_cache/
+*.env
+
+.DS_Store
