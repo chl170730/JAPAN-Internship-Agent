@@ -152,7 +152,8 @@ pytest -q
 当前修复：
 
 - `LOCAL_LLM_TIMEOUT` 默认降为 12 秒。
-- 一轮 pipeline 内第一次 LLM 调用失败后，后续直接使用 deterministic fallback。
+- 只有模型 endpoint 不可达、超时、连接失败这类 transport failure 才会禁用本轮后续 LLM 调用。
+- 单次 JSON/schema 输出错误只对当前步骤 fallback，不再禁用整轮 LLM。
 - `MAX_SECONDS_PER_COMPANY` 限制单公司最长抓取时间。
 
 建议配置：
@@ -444,6 +445,316 @@ python -m app.cli debug-run <run_id>
 - `test_verifier_rejects_closed_candidate_even_if_it_mentions_engineering`
 - `test_verifier_rejects_non_target_category`
 
+## 17. 审计器允许招聘经验/就活建议页作为岗位入库
+
+现象：
+
+- `/jobs` 出现 `採用担当者の本音` 这类页面。
+- Evidence 是就活建议、採用担当者访谈、学生参加インターンシップ的建议，并不是一个开放岗位或实习项目。
+- 页面被错误标成 `SE / open`，因为正文里同时出现了 `インターンシップ`、日本招聘站上下文和技术相关词。
+
+原因：
+
+- 旧 `EvidenceVerifier` 只审了“文本是否包含日本 + 实习 + 技术 + 非关闭”。
+- 没有审“页面本身是不是岗位/项目详情页”。
+- 没有拒绝招聘内容页、员工故事、访谈、就活建议、泛招聘 landing page、404 页面。
+
+当前修复：
+
+- `EvidenceVerifier` 新增页面真实性审计：
+  - 拒绝 `採用担当者の本音 / 就活 / アドバイス / 社員紹介 / インタビュー / コラム / blog / topics / people / special` 等内容页。
+  - 拒绝 `Job Categories / Students & New Graduates / Internship 2026 / Not Found` 等泛标题。
+  - 要求标题能识别出技术岗位或实习项目，例如 `ITソリューションコース / DXエキスパートコース / Rakuten TECH Camp`。
+  - 要求页面有申请、截止、募集要項、応募資格、JD Code、開催期間等 opening/program-detail 证据。
+  - `unknown` 状态如果没有强申请/截止证据，不允许入库。
+- 新增离线审计清理命令：
+
+```bash
+python -m app.cli audit-jobs
+python -m app.cli audit-jobs --prune
+```
+
+本次清理结果：
+
+- 清掉 7 条旧脏数据。
+- 当前数据库只剩 5 条，全部通过审计：
+  - NRI 3 条
+  - Rakuten 2 条
+
+验证：
+
+```bash
+pytest -q
+python -m app.cli audit-jobs
+python -m app.cli stats
+```
+
+相关测试：
+
+- `test_verifier_rejects_recruiter_advice_page_even_when_it_mentions_internships`
+- `test_verifier_rejects_generic_recruiting_landing_page_as_job`
+
+## 18. 搜索 query 使用英文语境导致候选站点偏英文/偏海外
+
+现象：
+
+- 输入日本公司后，搜索候选里出现大量英文 careers 页面、海外页面或泛英文招聘页。
+- query 里有 `Japan internship software engineer careers`、`machine learning internship Japan` 这类欧美招聘语境。
+- 按欧美直觉搜 `2027 internship` 不稳定，但日本公司经常按 `2028卒 / 2027卒` 这种毕业年份发布インターン情報。
+
+原因：
+
+- 旧 query 同时生成英文和日文，且 deterministic fallback 里英文 query 占比过高。
+- Search API 即使设置日本区域，也会因为英文 query 返回英文站点。
+- 日本招聘周期更常见关键词是 `新卒 / 2028卒 / 2027卒 / 採用 / インターンシップ / 技術職`。
+
+当前修复：
+
+- LLM query prompt 改成日文招聘语境，不再要求 English/Japanese 混合。
+- deterministic query 删除英文 `careers internship software engineer`。
+- 默认 query 覆盖：
+  - `2028卒 インターンシップ エンジニア`
+  - `2028年卒 インターンシップ 技術職`
+  - `2027卒 インターンシップ エンジニア`
+  - `2029卒 インターンシップ エンジニア`
+  - `新卒採用 インターンシップ 技術職`
+  - `機械学習 / AI エンジニア インターンシップ`
+- 对 LLM 生成的英文-only query 做过滤。
+- Brave Search 语言从 `en` 改为 `ja`。
+- 搜索候选排序提高 `.co.jp/.jp`、`採用`、`新卒`、`インターン`、`2028卒/2027卒/2029卒` 权重。
+
+验证：
+
+```bash
+pytest -q
+```
+
+相关测试：
+
+- `test_graduation_year_queries_follow_japanese_recruiting_cycle`
+- `test_deterministic_queries_are_japanese_recruiting_queries`
+- `test_llm_generated_english_only_queries_are_filtered_out`
+
+## 19. 父级 internship URL 无法回退到年度 root / 子详情页
+
+现象：
+
+- 用户把 NRI 的 `/recruit/2028/contents/internship/` 这类父级 internship path 作为 source。
+- 页面本身可能不可抓、内容不足或没有显式 `<a href>` 链接。
+- 直接使用 `/contents/internship/it/`、`/dx/`、`/security/` 子页面可以找到岗位，但父路径入口找不到。
+
+原因：
+
+- 旧 frontier 只把用户确认 URL 作为唯一初始入口。
+- 没有从 `/recruit/<year>/contents/internship/` 自动补同年度 `/recruit/<year>/`。
+- 链接提取只读 `<a href>`，无法读取卡片式 `data-href / data-url / onclick location.href`。
+- 没有“父级年度页课程块拆分”的保底逻辑。
+
+当前修复：
+
+- start URL expansion：
+  - `/recruit/2028/contents/internship/`
+  - 自动补 `/recruit/2028/`
+  - debug notes 记录 `expanded_start_url: ... (cohort root fallback from internship path)`。
+- link extraction 支持：
+  - `data-href`
+  - `data-url`
+  - `data-link`
+  - `onclick="location.href='...'"`
+  - `window.open('...')`
+- link scoring 提高以下课程链接优先级：
+  - `/contents/internship/`
+  - `VIEW MORE`
+  - `IT SOLUTION`
+  - `DX EXPERT`
+  - `SECURITY`
+  - `ITソリューション`
+  - `DXエキスパート`
+  - `セキュリティ`
+- 新增 `CourseIndexExtractor`：
+  - 父页没有成功排入课程详情链接时触发。
+  - 能从 NRI 年度 root 课程块保底抽出 IT/DX/Security。
+  - 明确拒绝 `経営戦略コンサルティングコース`，记录 `non-technical consulting course`。
+  - 保底候选仍必须经过 `EvidenceVerifier`。
+
+验证：
+
+```bash
+pytest -q
+python -m app.cli audit-jobs
+```
+
+相关测试：
+
+- `test_internship_parent_url_expands_to_cohort_root`
+- `test_parent_internship_url_falls_back_to_root_and_course_index`
+- `test_course_index_extracts_technical_courses_and_skips_consulting`
+- `test_extract_links_reads_card_data_and_onclick_urls`
+
+## 20. NRI 集团官网 career 页跨域到 working.nri.co.jp 被拒绝
+
+现象：
+
+- 使用 `https://www.nri.com/jp/career.html` 作为 source 时找不到 internship。
+- 该页面明明链接到 `working.nri.co.jp` 的 `2028年新卒採用サイト`，并写有夏期インターンシップ募集開始。
+- 直接使用 `working.nri.co.jp/recruit/2028/` 或子页面可以找到岗位。
+
+原因：
+
+- 旧 crawler 只允许同站点或白名单 ATS。
+- `nri.com` 和 `working.nri.co.jp` root domain 不同，被当成无关跨站链接拒绝。
+- 进入 `working.nri.co.jp` 后，后续子链接仍用原始 `nri.com` 做同站判断，也可能被继续拒绝。
+
+当前修复：
+
+- link allowlist 改为同时判断：
+  - 是否与原始 start URL 同站或 ATS 白名单；
+  - 是否与当前页面同站或 ATS 白名单；
+  - 是否是官方招聘桥接域名。
+- 官方招聘桥接域名规则：
+  - link text / URL 必须包含 `採用 / 新卒 / インターン / recruit / career / 2028` 等招聘信号；
+  - 起始域名、当前域名、目标域名或公司名必须共享公司 token，例如 `nri`；
+  - 拒绝 salary/review/口コミ/news/press 等噪声。
+- NRI corporate career page 现在可以进入 `working.nri.co.jp/recruit/2028/`，再通过课程详情链接或课程索引保底抽取技术 internship。
+
+验证：
+
+```bash
+pytest -q
+python -m app.cli audit-jobs
+```
+
+相关测试：
+
+- `test_nri_corporate_career_page_can_bridge_to_working_recruit_site`
+
+## 21. Rakuten 工程师新卒页有实习信息但显示 0 job
+
+现象：
+
+- Source URL 是 `https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/`。
+- 页面上方写有 `2028年入社向け`、`夏のインターンシップ`、`夏の陣`、`Rakuten TECH Camp`、募集期間和エントリー入口。
+- 页面下方同时包含 `2027年入社向け 募集終了`、过往募集ポジション和大量工程师职位说明。
+- 系统显示 `recruiting_page_found_but_no_specific_openings: 0 job(s)`。
+
+原因：
+
+- 该页不是单一岗位详情页，而是“工程师新卒招聘索引 + 当前实习入口 + 历史岗位说明”的混合页面。
+- 旧分类容易把它当成 `job_detail`，抽出一个泛化或已关闭候选后就提前停止。
+- 因为提前停止，frontier 没继续进入真正的子详情页，例如 `natsunojin-2028joiners` 和 `rakuten-tech-camp-2028joiners`。
+
+当前修复：
+
+- 对包含 `エンジニア新卒採用 / 2028年入社向け / 短期・長期インターンシップ / 詳細はこちら / 募集終了` 混合信号的页面，强制归类为 `internship_program`，动作改为 `select_next_links`。
+- 即使 LLM 把该类页面误判成 `job_detail` 或 `no_openings`，分类 guard 也会把它拉回“继续找子链接”的路径。
+- pipeline 不再因为“抽到了候选”就停止；只有候选通过 `EvidenceVerifier` 后，详情页才允许提前停止。被审计拒绝的候选会继续走 link frontier。
+- Rakuten event/detail 链接如 `夏の陣詳細はこちら`、`Rakuten TECH Camp詳細はこちら` 会被选入 frontier，新闻等无关链接不会进入。
+
+验证：
+
+```bash
+pytest -q
+python -m app.cli audit-jobs
+```
+
+相关测试：
+
+- `test_rakuten_engineer_recruiting_page_is_treated_as_internship_index`
+- `test_rakuten_engineer_event_links_are_selected_from_mixed_index`
+- `test_rejected_job_detail_candidate_does_not_stop_link_frontier`
+
+## 22. 本地模型看起来“上下文丢失”或无法理解结构化爬虫数据
+
+现象：
+
+- 页面和链接已经被 crawler 抽成结构化数据，但 LLM 排序/分类/选链接不稳定。
+- 某一步 LLM 返回了不合法 JSON 或 schema validation error 后，后续页面判断都像没有使用 LLM。
+- 用户感知像是“本地模型上下文丢失”。
+
+原因：
+
+- 本地 OpenAI-compatible chat 调用本来就是无状态的；每一步必须把需要的结构化上下文完整传入。
+- 旧代码在 `rank_search_results` 和 `select_links` 中把 Python `dict` 用 `str(user)` 发给模型，不是合法 JSON，例如单引号、Python 布尔值、对象 repr 都会降低模型对结构的理解。
+- 旧错误处理把所有异常都当成 LLM 不可用；一次 schema/JSON 输出错误会导致 `llm_disabled=True`，本轮公司后续步骤全部退回 deterministic fallback。
+
+当前修复：
+
+- 所有 LLM 输入统一通过 `_json_payload()` 序列化为合法 JSON，保留日文字符。
+- 每个 LLM payload 都带 `task` 字段，例如：
+  - `generate_japanese_recruiting_queries`
+  - `rank_search_results`
+  - `classify_crawled_page`
+  - `select_frontier_links`
+  - `extract_verified_job_candidates`
+- page classification 输入现在包含 `links_preview`，让模型能看到当前页有哪些详情入口。
+- job extraction 输入包含页面链接，方便模型选择申请 URL 或识别详情页。
+- transport failure 才禁用本轮后续 LLM；单次 JSON/schema 错误只让当前步骤 fallback，后续步骤仍可继续调用 LLM。
+
+验证：
+
+```bash
+pytest -q
+```
+
+相关测试：
+
+- `test_json_payload_is_valid_json_not_python_repr`
+- `test_schema_error_does_not_disable_later_llm_decisions`
+- `test_transport_failure_disables_later_llm_calls_in_same_run`
+
+## 23. 无法判断是本地基座模型弱，还是 crawler/link extraction 弱
+
+现象：
+
+- Rakuten 页面仍然有抓取问题时，很难判断失败来自哪里。
+- 可能是本地模型没有理解页面结构，也可能是 crawler 根本没有抽到关键链接。
+- 只看最终 `0 job` 无法区分“模型能力问题”和“页面抓取/链接提取问题”。
+
+原因：
+
+- 旧系统只用一个本地模型路径，没有 API 模型对照组。
+- Debug report 记录了 crawler 过程，但没有一个命令把同一份页面输入同时喂给本地模型和更强 API 模型。
+- 没有把 `link_count / selected_links / extracted_jobs / verifier reasons` 并排比较。
+
+当前修复：
+
+- LLM 客户端改为 OpenAI-compatible，可配置本地模型和远端 API 模型。
+- 新增 API probe 配置：
+
+```env
+API_LLM_BASE_URL=
+API_LLM_MODEL=
+API_LLM_API_KEY=
+API_LLM_TIMEOUT=30
+```
+
+- 新增诊断命令：
+
+```bash
+python -m app.cli llm-probe-url "https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/" --company Rakuten --provider both
+```
+
+- 输出会包含：
+  - page fetch summary
+  - link count 和 links sample
+  - local/API 的 page classification
+  - local/API 的 selected links
+  - local/API 的 extracted jobs
+  - verifier accepted/rejected reasons
+  - comparison status，例如 `api_stronger_on_link_selection` 或 `api_stronger_on_extraction`
+
+判断方式：
+
+- API 能选出 Rakuten internship detail links，本地不能：本地基座模型/上下文能力是主要嫌疑。
+- 两边都选不出，但 `links_sample` 里没有关键链接：crawler/link extraction 是主要嫌疑。
+- 两边都能选链接但都不入库：extractor/verifier 或详情页二跳流程是主要嫌疑。
+
+验证：
+
+```bash
+pytest -q
+```
+
 ## 快速排查命令
 
 ```bash
@@ -452,5 +763,6 @@ python -m app.cli stats
 python -m app.cli resolve "NRI" --force
 python -m app.cli crawl-source 1
 python -m app.cli collect
+python -m app.cli audit-jobs
 pytest -q
 ```

@@ -4,6 +4,7 @@ import re
 from datetime import UTC, datetime
 
 from app.core.config import Settings, get_settings
+from app.core.course_index import CourseIndexExtractor
 from app.core.db import Database
 from app.core.decision import DecisionEngine
 from app.core.fetcher import PageFetcher
@@ -23,7 +24,7 @@ from app.core.models import (
 )
 from app.core.search import SearchClient, SearchUnavailable
 from app.core.text_rules import CLOSED_TERMS, OPEN_TERMS, contains_any
-from app.core.url_rules import is_same_site_or_allowed, normalize_url
+from app.core.url_rules import host, is_blocked_domain, is_same_site_or_allowed, normalize_url
 from app.core.verifier import EvidenceVerifier
 
 
@@ -36,6 +37,7 @@ class InternshipSearchPipeline:
         search_client: SearchClient | None = None,
         fetcher: PageFetcher | None = None,
         verifier: EvidenceVerifier | None = None,
+        course_extractor: CourseIndexExtractor | None = None,
     ) -> None:
         self.db = db
         self.settings = settings or get_settings()
@@ -43,6 +45,7 @@ class InternshipSearchPipeline:
         self.search_client = search_client or SearchClient(self.settings)
         self.fetcher = fetcher or PageFetcher(self.settings)
         self.verifier = verifier or EvidenceVerifier()
+        self.course_extractor = course_extractor or CourseIndexExtractor()
 
     async def resolve_company(self, company_query: str, force: bool = False) -> ResolveOutcome:
         company_query = company_query.strip()
@@ -125,16 +128,8 @@ class InternshipSearchPipeline:
     async def search_company_jobs(self, company: str, start_url: str) -> SearchOutcome:
         start_url = normalize_url(start_url)
         frontier = Frontier()
-        frontier.push(
-            CrawlCandidate(
-                url=start_url,
-                parent_url=None,
-                link_text="confirmed start url",
-                depth=0,
-                priority=1.0,
-                reason="User-confirmed start URL.",
-            )
-        )
+        start_candidates, startup_notes = _expanded_start_candidates(start_url)
+        frontier.extend(start_candidates)
         visited: set[str] = set()
         checked_urls: list[str] = []
         jobs = []
@@ -143,7 +138,7 @@ class InternshipSearchPipeline:
         page_visits: list[PageVisitTrace] = []
         link_decisions: list[LinkDecisionTrace] = []
         job_candidates: list[JobCandidateTrace] = []
-        verifier_notes: list[str] = []
+        verifier_notes: list[str] = [*startup_notes]
         started_at = datetime.now(tz=UTC)
 
         while not frontier.empty() and len(visited) < self.settings.max_pages_per_company:
@@ -174,6 +169,7 @@ class InternshipSearchPipeline:
 
             if classification.recommended_action == "extract_jobs" or classification.page_type in {"job_detail", "job_list"}:
                 extracted = await self.decisions.extract_jobs(company, page)
+                accepted_from_page = False
                 for job in extracted:
                     verification = self.verifier.verify(job, page, start_url)
                     job_candidates.append(
@@ -191,9 +187,10 @@ class InternshipSearchPipeline:
                     verifier_notes.extend(verification.reasons)
                     if verification.accepted:
                         jobs.append(verification.job)
+                        accepted_from_page = True
                     else:
                         errors.append(f"Rejected extracted job candidate from {page.final_url}: {job.title} ({'; '.join(verification.reasons)})")
-                if extracted and classification.page_type == "job_detail":
+                if accepted_from_page and classification.page_type == "job_detail":
                     continue
 
             if classification.page_type == "no_openings":
@@ -218,7 +215,7 @@ class InternshipSearchPipeline:
                 elif url in visited:
                     accepted = False
                     rejection_reason = "already visited"
-                elif not is_same_site_or_allowed(url, start_url, self.settings.allowed_external_domains):
+                elif not _is_allowed_next_url(url, start_url, page.final_url, link_text, company, self.settings.allowed_external_domains):
                     accepted = False
                     rejection_reason = "outside confirmed site or allowed ATS domains"
                 link_decisions.append(
@@ -245,6 +242,29 @@ class InternshipSearchPipeline:
                     )
                 )
             link_decisions.extend(_unselected_interesting_link_traces(page, selected_urls, candidate.depth + 1, self.settings.max_links_per_page))
+            if classification.page_type == "internship_program" and not any(_is_course_detail_candidate(item) for item in next_candidates):
+                course_result = self.course_extractor.extract(company, page)
+                verifier_notes.extend(course_result.notes)
+                job_candidates.extend(course_result.rejected)
+                for job in course_result.jobs:
+                    verification = self.verifier.verify(job, page, start_url)
+                    job_candidates.append(
+                        JobCandidateTrace(
+                            source_url=verification.job.source_url or page.final_url,
+                            title=verification.job.title,
+                            category=verification.job.category,
+                            status=verification.job.status,
+                            accepted=verification.accepted,
+                            rejection_reasons=verification.reasons,
+                            evidence_text=verification.job.evidence_text,
+                            confidence=verification.job.confidence,
+                        )
+                    )
+                    verifier_notes.extend(verification.reasons)
+                    if verification.accepted:
+                        jobs.append(verification.job)
+                    else:
+                        errors.append(f"Rejected course index job candidate from {page.final_url}: {job.title} ({'; '.join(verification.reasons)})")
             frontier.extend(next_candidates)
 
         deduped_jobs = _dedupe_jobs(jobs)
@@ -298,6 +318,9 @@ def pipeline_status(settings: Settings | None = None) -> dict[str, object]:
         "llm": {
             "base_url": settings.local_llm_base_url,
             "model": settings.local_llm_model,
+            "api_base_url": settings.api_llm_base_url,
+            "api_model": settings.api_llm_model,
+            "api_configured": bool(settings.api_llm_base_url and settings.api_llm_model and settings.api_llm_api_key),
             "required": settings.llm_required,
         },
         "stages": [
@@ -364,6 +387,100 @@ def _is_generic_company_head(value: str) -> bool:
 def _is_valid_extracted_job(job, page_url: str = "", start_url: str = "") -> bool:
     page = FetchedPage(url=page_url or job.source_url, final_url=page_url or job.source_url, title=job.title, text=job.evidence_text)
     return EvidenceVerifier().verify(job, page, start_url).accepted
+
+
+def _expanded_start_candidates(start_url: str) -> tuple[list[CrawlCandidate], list[str]]:
+    candidates = [
+        CrawlCandidate(
+            url=start_url,
+            parent_url=None,
+            link_text="confirmed start url",
+            depth=0,
+            priority=1.0,
+            reason="User-confirmed start URL.",
+        )
+    ]
+    notes: list[str] = []
+    cohort_root = _cohort_root_from_internship_path(start_url)
+    if cohort_root and cohort_root != start_url:
+        candidates.append(
+            CrawlCandidate(
+                url=cohort_root,
+                parent_url=start_url,
+                link_text="cohort root fallback",
+                depth=0,
+                priority=0.95,
+                reason="cohort root fallback from internship path",
+            )
+        )
+        notes.append(f"expanded_start_url: {cohort_root} (cohort root fallback from internship path)")
+    return candidates, notes
+
+
+def _cohort_root_from_internship_path(url: str) -> str:
+    normalized = normalize_url(url)
+    match = re.match(r"^(https?://[^/]+(?:/[^/]+)*/recruit/\d{4})/contents/internship/?$", normalized)
+    if not match:
+        return ""
+    return normalize_url(match.group(1) + "/")
+
+
+def _is_course_detail_candidate(candidate: CrawlCandidate) -> bool:
+    haystack = f"{candidate.url} {candidate.link_text} {candidate.reason}".lower()
+    return bool(
+        re.search(r"/contents/internship/(it|dx|security)/?$", haystack)
+        or any(token in haystack for token in ["it solution", "dx expert", "security", "itソリューション", "dxエキスパート", "セキュリティコース"])
+    )
+
+
+def _is_allowed_next_url(
+    url: str,
+    start_url: str,
+    current_url: str,
+    link_text: str,
+    company: str,
+    allowed_domains: list[str],
+) -> bool:
+    if not url or is_blocked_domain(url):
+        return False
+    if is_same_site_or_allowed(url, start_url, allowed_domains):
+        return True
+    if is_same_site_or_allowed(url, current_url, allowed_domains):
+        return True
+    return _is_official_recruiting_bridge(url, start_url, current_url, link_text, company)
+
+
+def _is_official_recruiting_bridge(url: str, start_url: str, current_url: str, link_text: str, company: str) -> bool:
+    target_host = host(url)
+    if not target_host:
+        return False
+    haystack = f"{url} {link_text}".lower()
+    if not contains_any(
+        haystack,
+        ["採用", "新卒", "インターン", "インターンシップ", "recruit", "career", "careers", "2027", "2028", "2029"],
+    ):
+        return False
+    if any(token in haystack for token in ["salary", "review", "口コミ", "評判", "news", "press"]):
+        return False
+
+    source_tokens = _domain_company_tokens(start_url) | _domain_company_tokens(current_url) | _company_tokens(company)
+    target_tokens = _domain_company_tokens(url)
+    if source_tokens & target_tokens:
+        return True
+    return target_host.startswith(("working.", "recruit.", "career.", "careers.", "jobs."))
+
+
+def _domain_company_tokens(url: str) -> set[str]:
+    hostname = host(url)
+    tokens = set(re.findall(r"[a-z0-9]{3,}", hostname.lower()))
+    generic = {"www", "com", "co", "jp", "corp", "career", "careers", "recruit", "working", "jobs", "global"}
+    return {token for token in tokens if token not in generic}
+
+
+def _company_tokens(company: str) -> set[str]:
+    tokens = set(re.findall(r"[a-z0-9]{3,}", company.lower()))
+    generic = {"inc", "corp", "corporation", "company", "group", "japan"}
+    return {token for token in tokens if token not in generic}
 
 
 def _dedupe_jobs(jobs):

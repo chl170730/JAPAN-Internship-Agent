@@ -8,7 +8,9 @@ from datetime import date
 import uvicorn
 
 from app.core.config import get_settings
+from app.core.audit import audit_existing_jobs
 from app.core.db import Database
+from app.core.llm_probe import probe_url
 from app.core.pipeline import InternshipSearchPipeline, pipeline_status
 from app.core.report import generate_report
 from app.web.app import create_app
@@ -30,6 +32,9 @@ def build_parser() -> argparse.ArgumentParser:
     debug_run = subparsers.add_parser("debug-run", help="Show a structured crawl debug report")
     debug_run.add_argument("run_id", type=int)
 
+    audit = subparsers.add_parser("audit-jobs", help="Re-run the evidence verifier against stored jobs")
+    audit.add_argument("--prune", action="store_true", help="Delete stored jobs rejected by the verifier")
+
     reset = subparsers.add_parser("reset-db", help="Clear all local database state")
     reset.add_argument("--confirm-clear-database", action="store_true")
 
@@ -43,6 +48,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     crawl = subparsers.add_parser("crawl-source", help="Refresh one confirmed source by source id")
     crawl.add_argument("source_id", type=int)
+
+    probe = subparsers.add_parser("llm-probe-url", help="Compare local LLM and API LLM decisions on one fetched URL")
+    probe.add_argument("url")
+    probe.add_argument("--company", default="Rakuten")
+    probe.add_argument("--provider", choices=["local", "api", "both"], default="both")
 
     report = subparsers.add_parser("report", help="Generate markdown report")
     report.add_argument("--date", default="")
@@ -76,6 +86,9 @@ def main() -> None:
         run = db.get_run(args.run_id)
         print(json.dumps(run or {"error": "run not found"}, ensure_ascii=False, indent=2))
         return
+    if args.command == "audit-jobs":
+        print(json.dumps(audit_existing_jobs(db, prune=args.prune), ensure_ascii=False, indent=2))
+        return
     if args.command == "reset-db":
         if not args.confirm_clear_database:
             print("Refusing to clear database without --confirm-clear-database")
@@ -93,6 +106,10 @@ def main() -> None:
     if args.command == "crawl-source":
         outcome = asyncio.run(pipeline.crawl_source(args.source_id))
         print(outcome.model_dump())
+        return
+    if args.command == "llm-probe-url":
+        providers = ["local", "api"] if args.provider == "both" else [args.provider]
+        print(json.dumps(asyncio.run(probe_url(args.company, args.url, providers=providers, settings=settings)), ensure_ascii=False, indent=2))
         return
     if args.command == "collect":
         print(asyncio.run(pipeline.collect_enabled_sources()))

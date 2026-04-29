@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import re
+from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import Settings, get_settings
@@ -46,17 +49,30 @@ class DecisionEngine:
 
     async def generate_queries(self, company: str) -> SearchQueryPlan:
         system = f"""{JSON_ONLY}
-You generate web search queries for finding official Japan recruiting pages and internship pages.
+You generate Japanese web search queries for official Japan recruiting pages and internship pages.
+Use Japanese recruiting wording such as 採用, 新卒, インターンシップ, エンジニア, 技術職, 2028卒.
+Do not generate English-only queries like "careers internship software engineer".
 The target jobs are SE, MLE, and AI agent/LLM product engineering internships in Japan.
 Schema: {{"queries": ["..."]}}"""
-        user = f"Company query: {company}\nGenerate 6 diverse English/Japanese queries."
+        user = _json_payload(
+            {
+                "task": "generate_japanese_recruiting_queries",
+                "company_query": company,
+                "requirements": [
+                    "Generate 6 diverse Japanese queries.",
+                    "Include graduation-year terms such as 2028卒 when useful.",
+                    "Do not use English-only careers/internship phrasing.",
+                ],
+            }
+        )
         try:
             payload = await self._json_chat(system, user)
             queries = [str(item) for item in payload.get("queries", []) if str(item).strip()]
-            if queries:
-                return SearchQueryPlan(company_query=company, queries=_dedupe_queries([*queries, *_deterministic_queries(company)])[:10])
+            japanese_queries = _japanese_recruiting_queries([*queries, *_deterministic_queries(company)])
+            if japanese_queries:
+                return SearchQueryPlan(company_query=company, queries=japanese_queries[:10])
         except Exception as exc:
-            self._note_or_raise(f"LLM query generation unavailable; using deterministic queries: {exc}")
+            self._note_or_raise(f"LLM query generation unavailable; using deterministic queries: {exc}", disable_llm=isinstance(exc, LLMUnavailable))
         return SearchQueryPlan(company_query=company, queries=_deterministic_queries(company))
 
     async def rank_search_results(self, company: str, results: list[SearchResult]) -> list[SourceCandidate]:
@@ -66,15 +82,21 @@ Rank search results as source URLs for a Japan internship crawler.
 Prefer official company recruiting/careers pages and mainstream ATS/job pages.
 Reject blogs, reviews, random articles, salary sites, and unrelated companies.
 Schema: {{"candidates":[{{"url":"...","title":"...","snippet":"...","source_type":"official_recruiting_page|official_company_page|mainstream_job_site|unknown","confidence":0.0,"reason":"..."}}]}}"""
-        user = {"company": company, "results": [item.model_dump() for item in results[:20]]}
+        user = _json_payload(
+            {
+                "task": "rank_search_results",
+                "company": company,
+                "results": [item.model_dump() for item in results[:20]],
+            }
+        )
         try:
-            payload = await self._json_chat(system, str(user))
+            payload = await self._json_chat(system, user)
             candidates = [SourceCandidate.model_validate(item) for item in payload.get("candidates", [])]
             candidates = [item for item in candidates if not looks_like_job_board_noise(item.url, item.title, item.snippet)]
             if candidates:
                 return _merge_candidates(candidates, fallback)[:8]
         except Exception as exc:
-            self._note_or_raise(f"LLM search ranking unavailable; using deterministic ranking: {exc}")
+            self._note_or_raise(f"LLM search ranking unavailable; using deterministic ranking: {exc}", disable_llm=isinstance(exc, LLMUnavailable))
         return fallback
 
     async def classify_page(self, company: str, page: FetchedPage) -> PageClassification:
@@ -82,12 +104,24 @@ Schema: {{"candidates":[{{"url":"...","title":"...","snippet":"...","source_type
         system = f"""{JSON_ONLY}
 Classify one crawled page for a Japan SE/MLE/Agent internship search.
 Schema: {{"page_type":"official_recruiting_home|job_list|job_detail|internship_program|event_or_seminar|new_grad_page|no_openings|login_required|external_ats_redirect|irrelevant|unknown","has_target_info":true,"should_continue":true,"confidence":0.0,"evidence_text":"short quote/paraphrase","recommended_action":"extract_jobs|select_next_links|stop_this_branch|mark_no_openings|manual_review"}}"""
-        user = f"Company: {company}\nURL: {page.final_url}\nTitle: {page.title}\nText preview:\n{preview}"
+        user = _json_payload(
+            {
+                "task": "classify_crawled_page",
+                "company": company,
+                "page": {
+                    "url": page.final_url,
+                    "title": page.title,
+                    "text_preview": preview,
+                    "links_preview": [item.model_dump() for item in page.links[:30]],
+                },
+            }
+        )
         try:
             payload = await self._json_chat(system, user)
-            return _coerce_page_classification(payload)
+            classification = _coerce_page_classification(payload)
+            return _guard_page_classification(page, classification)
         except Exception as exc:
-            self._note_or_raise(f"LLM page classification unavailable; using deterministic classification: {exc}")
+            self._note_or_raise(f"LLM page classification unavailable; using deterministic classification: {exc}", disable_llm=isinstance(exc, LLMUnavailable))
             return self._classify_page_fallback(page)
 
     async def select_links(self, company: str, page: FetchedPage, links: list[ExtractedLink]) -> list[SelectedLink]:
@@ -97,21 +131,26 @@ Select which links should be visited next by a bounded recruiting crawler.
 Score links likely to contain Japan internships, engineer internships, jobs, new-grad technical programs, or official ATS pages.
 Do not select unrelated news/blog/review/salary pages.
 Schema: {{"selected_links":[{{"url":"...","score":0.0,"reason":"..."}}]}}"""
-        user = {
-            "company": company,
-            "current_url": page.final_url,
-            "title": page.title,
-            "text_preview": clean_text(page.text, 1800),
-            "links": [item.model_dump() for item in candidates],
-        }
+        user = _json_payload(
+            {
+                "task": "select_frontier_links",
+                "company": company,
+                "current_page": {
+                    "url": page.final_url,
+                    "title": page.title,
+                    "text_preview": clean_text(page.text, 1800),
+                },
+                "links": [item.model_dump() for item in candidates],
+            }
+        )
         try:
-            payload = await self._json_chat(system, str(user))
+            payload = await self._json_chat(system, user)
             selected = [SelectedLink.model_validate(item) for item in payload.get("selected_links", [])]
             selected = [item for item in selected if item.score >= self.settings.min_link_score]
             if selected:
                 return sorted(selected, key=lambda item: item.score, reverse=True)[: self.settings.max_links_per_page]
         except Exception as exc:
-            self._note_or_raise(f"LLM link selection unavailable; using deterministic link scoring: {exc}")
+            self._note_or_raise(f"LLM link selection unavailable; using deterministic link scoring: {exc}", disable_llm=isinstance(exc, LLMUnavailable))
         return self._select_links_fallback(links)
 
     async def extract_jobs(self, company: str, page: FetchedPage) -> list[JobOpening]:
@@ -121,7 +160,18 @@ Extract only evidence-backed Japan internship openings for SE, MLE, or AI Agent/
 Do not invent jobs. If the page only describes a past/closed program, return [].
 A job can be open only when the page has apply/entry/recruiting evidence and no closed/expired signal.
 Schema: {{"jobs":[{{"company":"...","title":"...","location":"...","category":"SE|MLE|Agent|Other","tags":["..."],"status":"open|closed|unknown","source_url":"...","apply_url":"...","summary":"...","skills_requirements":"...","deadline":"...","evidence_text":"...","confidence":0.0}}]}}"""
-        user = f"Company: {company}\nURL: {page.final_url}\nTitle: {page.title}\nText:\n{preview}"
+        user = _json_payload(
+            {
+                "task": "extract_verified_job_candidates",
+                "company": company,
+                "page": {
+                    "url": page.final_url,
+                    "title": page.title,
+                    "text": preview,
+                    "links": [item.model_dump() for item in page.links[:40]],
+                },
+            }
+        )
         try:
             payload = await self._json_chat(system, user)
             jobs = [JobOpening.model_validate(item) for item in payload.get("jobs", [])]
@@ -129,7 +179,7 @@ Schema: {{"jobs":[{{"company":"...","title":"...","location":"...","category":"S
             if jobs:
                 return jobs
         except Exception as exc:
-            self._note_or_raise(f"LLM job extraction unavailable; using deterministic extraction: {exc}")
+            self._note_or_raise(f"LLM job extraction unavailable; using deterministic extraction: {exc}", disable_llm=isinstance(exc, LLMUnavailable))
         return self._extract_jobs_fallback(company, page)
 
     def _rank_search_results_fallback(self, results: list[SearchResult]) -> list[SourceCandidate]:
@@ -140,10 +190,17 @@ Schema: {{"jobs":[{{"company":"...","title":"...","location":"...","category":"S
             score = 0.15
             if looks_like_recruiting_url(result.url, result.title, result.snippet):
                 score += 0.45
-            if contains_any(f"{result.url} {result.title} {result.snippet}", ["official", "採用", "careers", "recruit"]):
+            haystack = f"{result.url} {result.title} {result.snippet}"
+            if contains_any(haystack, ["採用", "新卒", "インターン", "技術職", "エンジニア", "募集", "採用情報"]):
+                score += 0.3
+            if contains_any(haystack, ["2027卒", "2028卒", "2029卒", "2027年卒", "2028年卒", "2029年卒"]):
+                score += 0.2
+            if contains_any(haystack, ["official", "careers", "recruit"]):
                 score += 0.25
-            if contains_any(f"{result.url} {result.title} {result.snippet}", INTERNSHIP_TERMS):
+            if contains_any(haystack, INTERNSHIP_TERMS):
                 score += 0.15
+            if ".co.jp" in result.url.lower() or ".jp/" in result.url.lower():
+                score += 0.08
             source_type = "official_recruiting_page" if score >= 0.6 else "unknown"
             candidates.append(
                 SourceCandidate(
@@ -161,6 +218,8 @@ Schema: {{"jobs":[{{"company":"...","title":"...","location":"...","category":"S
         focused_text = _focused_page_text(page)
         text = f"{page.title} {page.final_url} {focused_text}"
         evidence = clean_text(focused_text or page.text, 240)
+        if _looks_like_internship_index(page, text):
+            return PageClassification(page_type="internship_program", has_target_info=True, should_continue=True, confidence=0.74, evidence_text=evidence, recommended_action="select_next_links")
         has_open_signal = contains_any(text, OPEN_TERMS)
         has_closed_signal = contains_any(text, CLOSED_TERMS)
         if has_closed_signal and not has_open_signal:
@@ -203,6 +262,10 @@ Schema: {{"jobs":[{{"company":"...","title":"...","location":"...","category":"S
                 score += 0.3
             if contains_any(haystack, ["採用サイト", "新卒向け", "new graduate", "graduate", "newgrad", "new-grad", "2027", "2028", "2029"]):
                 score += 0.2
+            if "/contents/internship/" in lower_url:
+                score += 0.45
+            if contains_any(haystack, ["view more", "it solution", "dx expert", "security", "セキュリティ", "itソリューション", "dxエキスパート", "コース"]):
+                score += 0.3
             if "/graduates/event" in lower_url or "/graduates/internship" in lower_url:
                 score += 0.35
             if contains_any(haystack, ["tech camp", "夏の陣", "long-term", "short internship", "短期インターン", "長期インターン"]):
@@ -270,8 +333,9 @@ Schema: {{"jobs":[{{"company":"...","title":"...","location":"...","category":"S
         text = f"{job.title} {job.location} {job.summary} {job.skills_requirements} {job.evidence_text}"
         return contains_any(text, INTERNSHIP_TERMS) and has_japan_context(text, [job.source_url, job.apply_url, page.final_url]) and job.category in {"SE", "MLE", "Agent"}
 
-    def _note_or_raise(self, note: str) -> None:
-        self.llm_disabled = True
+    def _note_or_raise(self, note: str, disable_llm: bool = False) -> None:
+        if disable_llm:
+            self.llm_disabled = True
         if self.settings.llm_required:
             raise LLMUnavailable(note)
         self.notes.append(note)
@@ -288,6 +352,10 @@ def _compact_title(title: str) -> str:
         if sep in title:
             title = title.split(sep)[0].strip()
     return title[:120]
+
+
+def _json_payload(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
 
 
 def _infer_location(text: str, url: str = "") -> str:
@@ -354,16 +422,116 @@ def _looks_business_only_internship(title: str, text: str) -> bool:
     return not contains_any(f"{title} {text[:2200]}", strong_tech)
 
 
+def _looks_like_internship_index(page: FetchedPage, text: str) -> bool:
+    url_lower = page.final_url.lower()
+    is_cohort_root = bool(re.search(r"/recruit/\d{4}/?$", url_lower))
+    is_internship_parent = bool(re.search(r"/recruit/\d{4}/contents/internship/?$", url_lower))
+    if (is_cohort_root or is_internship_parent) and contains_any(
+        text,
+        ["2028年卒", "2028卒", "インターンシップ情報", "応募受付", "view more", "it solution", "dx expert", "security"],
+    ):
+        return True
+    return _looks_like_mixed_engineer_internship_index(page, text)
+
+
+def _looks_like_mixed_engineer_internship_index(page: FetchedPage, text: str) -> bool:
+    url_lower = page.final_url.lower().rstrip("/")
+    link_text = " ".join(f"{link.url} {link.text}" for link in page.links)
+    haystack = f"{text} {link_text}"
+    is_engineer_recruiting_page = (
+        "/graduates/recruit_engineer" in url_lower
+        or "/newgraduate/recruit_engineer" in url_lower
+        or contains_any(haystack, ["エンジニア新卒採用", "エンジニア職 の募集ページ", "エンジニア職の募集ページ"])
+    )
+    if not is_engineer_recruiting_page:
+        return False
+    has_current_internship_block = contains_any(
+        haystack,
+        [
+            "2028年入社向け",
+            "2028卒",
+            "夏のインターンシップ",
+            "短期インターンシップ",
+            "長期インターンシップ",
+            "インターンシップを2種類",
+            "募集期間",
+            "エントリーはこちら",
+        ],
+    )
+    has_detail_link_signal = contains_any(
+        haystack,
+        [
+            "/graduates/event/",
+            "/graduates/internship/",
+            "詳細はこちら",
+            "view more",
+            "rakuten tech camp",
+            "tech camp",
+            "夏の陣",
+        ],
+    )
+    has_mixed_history_signal = contains_any(haystack, ["過去募集", "2027年入社向け", "募集終了"])
+    return has_current_internship_block and (has_detail_link_signal or has_mixed_history_signal)
+
+
+def _guard_page_classification(page: FetchedPage, classification: PageClassification) -> PageClassification:
+    focused_text = _focused_page_text(page)
+    text = f"{page.title} {page.final_url} {focused_text}"
+    if _looks_like_internship_index(page, text) and classification.page_type in {"job_detail", "no_openings", "unknown"}:
+        return PageClassification(
+            page_type="internship_program",
+            has_target_info=True,
+            should_continue=True,
+            confidence=max(classification.confidence, 0.74),
+            evidence_text=classification.evidence_text or clean_text(focused_text or page.text, 240),
+            recommended_action="select_next_links",
+        )
+    return classification
+
+
 def _deterministic_queries(company: str) -> list[str]:
-    return [
-        f"{company} Japan internship software engineer careers",
-        f"{company} インターンシップ エンジニア 採用",
-        f"{company} 新卒 エンジニア インターン",
-        f"{company} 採用 情報 インターン",
-        f"{company} machine learning internship Japan",
-        f"{company} AI engineer internship Japan",
-        f"{company} careers Japan intern",
+    years = _target_graduation_years()
+    primary, secondary, tertiary = years[0], years[1], years[2]
+    return _dedupe_queries(
+        [
+            f"{company} 採用 インターンシップ エンジニア",
+            f"{company} {primary}卒 インターンシップ エンジニア",
+            f"{company} {primary}年卒 インターンシップ 技術職",
+            f"{company} {secondary}卒 インターンシップ エンジニア",
+            f"{company} {tertiary}卒 インターンシップ エンジニア",
+            f"{company} 新卒採用 インターンシップ 技術職",
+            f"{company} 採用サイト インターンシップ エンジニア",
+            f"{company} 長期インターン エンジニア",
+            f"{company} 機械学習 インターンシップ 採用",
+            f"{company} AI エンジニア インターンシップ 採用",
+            f"{company} {primary}卒 夏 インターン エンジニア",
+        ]
+    )
+
+
+def _target_graduation_years(base_year: int | None = None) -> list[int]:
+    year = base_year or datetime.now(tz=UTC).year
+    return [year + 2, year + 1, year + 3]
+
+
+def _japanese_recruiting_queries(queries: list[str]) -> list[str]:
+    japanese_recruiting_terms = [
+        "採用",
+        "新卒",
+        "インターン",
+        "インターンシップ",
+        "エンジニア",
+        "技術職",
+        "機械学習",
+        "長期インターン",
+        "2027卒",
+        "2028卒",
+        "2029卒",
+        "2027年卒",
+        "2028年卒",
+        "2029年卒",
     ]
+    return [query for query in _dedupe_queries(queries) if contains_any(query, japanese_recruiting_terms)]
 
 
 def _dedupe_queries(queries: list[str]) -> list[str]:

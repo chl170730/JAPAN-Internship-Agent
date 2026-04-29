@@ -7,6 +7,7 @@
 - LLM 不直接点网页、不猜 selector、不控制 DOM。
 - 程序负责搜索、抓取、URL 队列、去重、深度限制和入库。
 - LLM 只在受控 JSON schema 内做四件事：生成搜索 query、排序候选 URL、选择下一批链接、分类/抽取页面。
+- 搜索 query 默认使用日文招聘语境：`採用 / 新卒 / インターンシップ / エンジニア / 技術職 / 2028卒`，避免英文 `careers internship` 带来大量无关英文站点。
 - 独立的 Evidence Verifier 会在入库前校验“日本 + 实习 + SE/MLE/Agent + 非关闭”证据。
 - 每次运行都会保存 Debug Report：访问了哪些页面、为什么选择/跳过链接、候选岗位为什么被接受/拒绝。
 - “没找到岗位”是合法业务结果，会返回 `no_openings_found`、`recruiting_page_found_but_no_specific_openings` 或 `unknown`，不是报错。
@@ -33,6 +34,16 @@ Frontend
   -> Frontend / report
 ```
 
+## Project Context
+
+这个项目的关键上下文已经整理在：
+
+- `docs/conversation-context.md`
+- `bugs.md`
+- `AGENTS.md`
+
+后续开发不要只按单个公司补规则。当前产品方向是加入 `RunInspector`、`RecoveryPlanner` 和自动 recovery loop，让 agent 在 0 job 或抽取失败时自己诊断并二次行动。
+
 ## Setup
 
 ```bash
@@ -48,6 +59,22 @@ Local model default:
 export LOCAL_LLM_OPENAI_BASE_URL=http://127.0.0.1:11434/v1
 export LOCAL_LLM_MODEL=qwen2.5:7b-instruct
 ```
+
+Optional API model for capability probes:
+
+```bash
+export API_LLM_BASE_URL=https://api.openai.com/v1
+export API_LLM_MODEL=your-api-model
+export API_LLM_API_KEY=...
+```
+
+Use this to compare local vs API model behavior on the same fetched page:
+
+```bash
+python -m app.cli llm-probe-url "https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/" --company Rakuten --provider both
+```
+
+If the API model selects internship detail links but the local model does not, the base model is likely part of the problem. If neither model sees the relevant links and `link_count` is low, inspect fetching/link extraction instead.
 
 Search provider options:
 
@@ -70,9 +97,12 @@ python -m app.cli status
 python -m app.cli resolve "NRI"
 python -m app.cli confirm SESSION_ID CANDIDATE_INDEX
 python -m app.cli crawl-source SOURCE_ID
+python -m app.cli llm-probe-url URL --company COMPANY --provider both
 python -m app.cli collect
 python -m app.cli runs
 python -m app.cli debug-run RUN_ID
+python -m app.cli audit-jobs
+python -m app.cli audit-jobs --prune
 python -m app.cli report
 python -m app.cli serve --port 8013
 ```

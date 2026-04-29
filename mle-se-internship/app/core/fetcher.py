@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from urllib.parse import urldefrag
 
 import httpx
@@ -87,12 +88,37 @@ class PageFetcher:
 def extract_links(html: str, base_url: str) -> list[ExtractedLink]:
     soup = BeautifulSoup(html or "", "html.parser")
     unique: dict[str, ExtractedLink] = {}
-    for anchor in soup.find_all("a"):
-        href = anchor.get("href", "")
-        url = normalize_url(urldefrag(href)[0], base_url)
+
+    def add_link(raw_url: str, text: str = "") -> None:
+        url = normalize_url(urldefrag(raw_url or "")[0], base_url)
         if not url:
-            continue
-        text = clean_text(anchor.get_text(" ", strip=True), 160)
-        if url not in unique or (text and not unique[url].text):
-            unique[url] = ExtractedLink(url=url, text=text)
+            return
+        cleaned_text = clean_text(text, 160)
+        if url not in unique or (cleaned_text and not unique[url].text):
+            unique[url] = ExtractedLink(url=url, text=cleaned_text)
+
+    for anchor in soup.find_all("a"):
+        add_link(anchor.get("href", ""), anchor.get_text(" ", strip=True))
+
+    for node in soup.find_all(True):
+        text = node.get_text(" ", strip=True)
+        for attr in ["data-href", "data-url", "data-link"]:
+            add_link(node.get(attr, ""), text)
+        onclick = node.get("onclick", "")
+        for raw_url in _urls_from_onclick(onclick):
+            add_link(raw_url, text)
     return list(unique.values())
+
+
+def _urls_from_onclick(onclick: str) -> list[str]:
+    if not onclick:
+        return []
+    patterns = [
+        r"""(?:window\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]""",
+        r"""(?:window\.)?location\.assign\(\s*['"]([^'"]+)['"]""",
+        r"""window\.open\(\s*['"]([^'"]+)['"]""",
+    ]
+    urls: list[str] = []
+    for pattern in patterns:
+        urls.extend(match.group(1) for match in re.finditer(pattern, onclick, flags=re.I))
+    return urls

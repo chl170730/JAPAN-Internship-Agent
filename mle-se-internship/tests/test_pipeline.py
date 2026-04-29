@@ -4,7 +4,7 @@ import asyncio
 
 from app.core.db import Database
 from app.core.decision import DecisionEngine
-from app.core.models import FetchedPage, JobOpening, PageClassification, SearchResult, SelectedLink
+from app.core.models import ExtractedLink, FetchedPage, JobOpening, PageClassification, SearchResult, SelectedLink
 from app.core.pipeline import InternshipSearchPipeline
 
 
@@ -79,6 +79,72 @@ class FakeDecision(DecisionEngine):
         ]
 
 
+class MixedIndexFetcher:
+    async def fetch(self, url):
+        if url.endswith("/recruit_engineer/"):
+            return FetchedPage(
+                url=url,
+                final_url=url,
+                title="エンジニア職 | 新卒採用",
+                text="2028年入社向け 夏のインターンシップ 募集期間 2027年入社向け 募集終了しました。",
+                links=[
+                    ExtractedLink(
+                        url="https://corp.example.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/",
+                        text="Rakuten TECH Camp詳細はこちら",
+                    )
+                ],
+            )
+        return FetchedPage(
+            url=url,
+            final_url=url,
+            title="Rakuten TECH Camp 2026（長期インターンシップ）",
+            text="Tokyo Japan 長期インターンシップ Software Engineer 募集期間 エントリー Python TypeScript",
+            links=[],
+        )
+
+
+class MixedIndexDecision(DecisionEngine):
+    async def classify_page(self, company, page):
+        return PageClassification(page_type="job_detail", has_target_info=True, should_continue=False, recommended_action="extract_jobs", confidence=0.9)
+
+    async def select_links(self, company, page, links):
+        return [SelectedLink(url="https://corp.example.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/", score=0.95, reason="event detail")]
+
+    async def extract_jobs(self, company, page):
+        if page.final_url.endswith("/recruit_engineer/"):
+            return [
+                JobOpening(
+                    company=company,
+                    title="採用情報",
+                    location="Japan",
+                    category="SE",
+                    tags=["SE"],
+                    status="closed",
+                    source_url=page.final_url,
+                    apply_url=page.final_url,
+                    summary="Generic mixed recruiting page",
+                    evidence_text=page.text,
+                    confidence=0.5,
+                )
+            ]
+        return [
+            JobOpening(
+                company=company,
+                title="Rakuten TECH Camp 2026（長期インターンシップ）",
+                location="Tokyo, Japan",
+                category="SE",
+                tags=["SE"],
+                status="open",
+                source_url=page.final_url,
+                apply_url=page.final_url,
+                summary="Engineering internship",
+                skills_requirements="Python, TypeScript",
+                evidence_text=page.text,
+                confidence=0.9,
+            )
+        ]
+
+
 def test_resolve_confirm_and_crawl(tmp_path) -> None:
     asyncio.run(_run_resolve_confirm_and_crawl(tmp_path))
 
@@ -108,3 +174,23 @@ async def _run_resolve_confirm_and_crawl(tmp_path) -> None:
     assert debug_run is not None
     assert debug_run["debug"]["why_no_jobs"].startswith("Found 1 verified")
     assert len(debug_run["page_visits"]) == 2
+
+
+def test_rejected_job_detail_candidate_does_not_stop_link_frontier(tmp_path) -> None:
+    asyncio.run(_run_rejected_job_detail_candidate_does_not_stop_link_frontier(tmp_path))
+
+
+async def _run_rejected_job_detail_candidate_does_not_stop_link_frontier(tmp_path) -> None:
+    db = Database(tmp_path / "test.db")
+    db.init()
+    pipeline = InternshipSearchPipeline(db, decisions=MixedIndexDecision(), fetcher=MixedIndexFetcher())
+
+    outcome = await pipeline.search_company_jobs("Rakuten", "https://corp.example.co.jp/careers/graduates/recruit_engineer/")
+
+    assert outcome.status == "found_openings"
+    assert outcome.checked_urls == [
+        "https://corp.example.co.jp/careers/graduates/recruit_engineer/",
+        "https://corp.example.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/",
+    ]
+    assert outcome.jobs[0].title == "Rakuten TECH Camp 2026（長期インターンシップ）"
+    assert any(not candidate.accepted and candidate.title == "採用情報" for candidate in outcome.debug_report.job_candidates)

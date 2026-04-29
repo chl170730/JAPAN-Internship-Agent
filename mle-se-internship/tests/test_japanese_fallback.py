@@ -1,5 +1,5 @@
-from app.core.decision import DecisionEngine
-from app.core.models import ExtractedLink, FetchedPage
+from app.core.decision import DecisionEngine, _guard_page_classification
+from app.core.models import ExtractedLink, FetchedPage, PageClassification
 from app.core.pipeline import _is_valid_extracted_job
 from app.core.text_rules import classify_category, has_japan_context, has_strong_internship_context, is_target_job_text
 
@@ -105,6 +105,66 @@ def test_mixed_open_and_closed_internship_list_is_not_no_openings() -> None:
     classification = DecisionEngine()._classify_page_fallback(page)
     assert classification.page_type != "no_openings"
     assert classification.should_continue
+
+
+def test_rakuten_engineer_recruiting_page_is_treated_as_internship_index() -> None:
+    page = FetchedPage(
+        url="https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/",
+        final_url="https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/",
+        title="エンジニア職 | 新卒採用 | 楽天グループ株式会社",
+        text=(
+            "楽天グループ株式会社エンジニア新卒採用 こちらは エンジニア職 の募集ページです。"
+            "2028年入社向け 夏のインターンシップを2種類ご用意しております。"
+            "夏の陣 短期インターンシップ 募集期間 第1期 4/3 9:00 AM～5/7 9:00 AM "
+            "Rakuten TECH Camp 長期インターンシップ 募集期間 第1期 4/24 9:00 AM～5/7 9:00 AM "
+            "2027年入社向け 募集終了しました。過去募集ポジション Software Engineer AI/MLエンジニア"
+        ),
+        links=[
+            ExtractedLink(
+                url="https://corp.rakuten.co.jp/careers/graduates/event/natsunojin-2028joiners/",
+                text="夏の陣詳細はこちら",
+            ),
+            ExtractedLink(
+                url="https://corp.rakuten.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/",
+                text="Rakuten TECH Camp詳細はこちら",
+            ),
+        ],
+    )
+
+    classification = DecisionEngine()._classify_page_fallback(page)
+    assert classification.page_type == "internship_program"
+    assert classification.recommended_action == "select_next_links"
+
+    guarded = _guard_page_classification(
+        page,
+        PageClassification(page_type="job_detail", has_target_info=True, should_continue=False, recommended_action="extract_jobs"),
+    )
+    assert guarded.page_type == "internship_program"
+    assert guarded.recommended_action == "select_next_links"
+
+
+def test_rakuten_engineer_event_links_are_selected_from_mixed_index() -> None:
+    selected = DecisionEngine()._select_links_fallback(
+        [
+            ExtractedLink(
+                url="https://corp.rakuten.co.jp/careers/graduates/event/natsunojin-2028joiners/",
+                text="夏の陣詳細はこちら",
+            ),
+            ExtractedLink(
+                url="https://corp.rakuten.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/",
+                text="Rakuten TECH Camp詳細はこちら",
+            ),
+            ExtractedLink(
+                url="https://corp.rakuten.co.jp/news/update/",
+                text="ニュース",
+            ),
+        ]
+    )
+
+    selected_urls = [item.url for item in selected]
+    assert "https://corp.rakuten.co.jp/careers/graduates/event/natsunojin-2028joiners/" in selected_urls
+    assert "https://corp.rakuten.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/" in selected_urls
+    assert all("/news/" not in url for url in selected_urls)
 
 
 def test_graduate_event_detail_url_extracts_job_even_with_view_more_words() -> None:

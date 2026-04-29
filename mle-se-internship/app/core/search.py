@@ -52,7 +52,7 @@ class SearchClient:
         if not self.settings.brave_api_key:
             raise SearchUnavailable("BRAVE_SEARCH_API_KEY is not set")
         headers = {"X-Subscription-Token": self.settings.brave_api_key}
-        params = {"q": query, "count": limit, "country": "jp", "search_lang": "en"}
+        params = {"q": query, "count": limit, "country": "jp", "search_lang": "ja"}
         async with httpx.AsyncClient(timeout=20, headers=headers) as client:
             response = await client.get("https://api.search.brave.com/res/v1/web/search", params=params)
             response.raise_for_status()

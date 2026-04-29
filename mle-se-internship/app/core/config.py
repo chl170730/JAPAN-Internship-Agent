@@ -72,7 +72,12 @@ class Settings:
     tavily_api_key: str = os.getenv("TAVILY_API_KEY", "")
     local_llm_base_url: str = os.getenv("LOCAL_LLM_OPENAI_BASE_URL", os.getenv("LOCAL_LLM_BASE_URL", "http://127.0.0.1:11434/v1"))
     local_llm_model: str = os.getenv("LOCAL_LLM_MODEL", "qwen2.5:7b-instruct")
+    local_llm_api_key: str = os.getenv("LOCAL_LLM_API_KEY", "")
     llm_timeout_seconds: float = float(os.getenv("LOCAL_LLM_TIMEOUT", "12"))
+    api_llm_base_url: str = os.getenv("API_LLM_BASE_URL", "")
+    api_llm_model: str = os.getenv("API_LLM_MODEL", "")
+    api_llm_api_key: str = os.getenv("API_LLM_API_KEY", os.getenv("OPENAI_API_KEY", ""))
+    api_llm_timeout_seconds: float = float(os.getenv("API_LLM_TIMEOUT", os.getenv("LOCAL_LLM_TIMEOUT", "30")))
     llm_required: bool = os.getenv("LLM_REQUIRED", "0") == "1"
     fetch_timeout_seconds: float = float(os.getenv("FETCH_TIMEOUT", "18"))
     max_depth: int = int(os.getenv("MAX_DEPTH", "2"))

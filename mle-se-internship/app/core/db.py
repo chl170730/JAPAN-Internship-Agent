@@ -482,6 +482,11 @@ class Database:
             rows = conn.execute(f"SELECT * FROM jobs {where} ORDER BY datetime(last_seen_at) DESC LIMIT 500", tuple(params)).fetchall()
         return [_job_row(row) for row in rows]
 
+    def delete_job(self, job_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM job_status_events WHERE job_id = ?", (job_id,))
+            conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+
     def recent_runs(self, limit: int = 20) -> list[dict[str, object]]:
         with self.connect() as conn:
             rows = conn.execute(
