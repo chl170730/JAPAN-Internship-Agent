@@ -7,6 +7,76 @@
   </p>
   <p class="summary"><a href="{{ run.start_url }}" target="_blank" rel="noreferrer">{{ run.start_url }}</a></p>
   <p>{{ run.debug.why_no_jobs }}</p>
+  <p class="summary">Termination: {{ run.debug.termination_reason or "not recorded" }}</p>
+</section>
+
+<section class="panel" style="margin-top:18px;">
+  <h2>Agent Digests</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Page</th>
+        <th>Blocks</th>
+        <th>Top Evidence</th>
+        <th>Uncertainty</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for digest in run.digests %}
+      <tr>
+        <td>
+          <a href="{{ digest.url }}" target="_blank" rel="noreferrer">{{ digest.url }}</a>
+          <p class="summary">{{ digest.render_method }}{% if digest.rendered %} rendered{% else %} static{% endif %}</p>
+        </td>
+        <td>
+          <span class="pill">{{ digest.block_count }} blocks</span>
+          <span class="pill">{{ digest.link_count }} links</span>
+          <span class="pill">{{ digest.action_count }} actions</span>
+        </td>
+        <td>
+          {% for block in digest.top_blocks[:3] %}
+            <p class="summary"><strong>{{ "%.2f"|format(block.score) }}</strong> {{ block.heading or block.text[:80] }}<br>{{ block.text[:220] }}</p>
+          {% else %}
+            <p class="summary">No high-signal block.</p>
+          {% endfor %}
+        </td>
+        <td>
+          {% for uncertainty in digest.uncertainties %}
+            <span class="pill">{{ uncertainty }}</span>
+          {% else %}
+            <span class="pill">none</span>
+          {% endfor %}
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="4" class="summary">No PageDigest trace was recorded.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="grid" style="margin-top:18px;">
+  <article class="panel">
+    <h2>Retry Plan</h2>
+    {% for retry in run.retry_attempts %}
+      <p class="summary"><strong>#{{ retry.attempt }}</strong> {{ retry.trigger }} → {{ retry.action }}<br>{{ retry.reason }}</p>
+    {% else %}
+      <p class="summary">No retry was needed or planned.</p>
+    {% endfor %}
+  </article>
+  <article class="panel">
+    <h2>Frontier Audit</h2>
+    {% for event in run.frontier_events[:8] %}
+      <p class="summary">
+        <span class="{{ 'ok' if event.accepted else 'bad' }}">{{ "queued" if event.accepted else "rejected" }}</span>
+        {{ "%.2f"|format(event.priority) }}
+        <a href="{{ event.to_url }}" target="_blank" rel="noreferrer">{{ event.link_text or event.to_url }}</a>
+        <br>{{ event.reason }}
+      </p>
+    {% else %}
+      <p class="summary">No frontier audit events.</p>
+    {% endfor %}
+  </article>
 </section>
 
 <section class="grid" style="margin-top:18px;">

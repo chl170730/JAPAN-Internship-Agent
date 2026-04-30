@@ -116,9 +116,24 @@ def classify_category(text: str) -> tuple[str, list[str]]:
 
 
 def infer_open_status(text: str) -> tuple[str, str]:
-    if contains_any(text, CLOSED_TERMS):
+    has_closed = contains_any(text, CLOSED_TERMS)
+    has_strong_open = contains_any(
+        text,
+        [
+            "apply now",
+            "entry",
+            "エントリー",
+            "エントリーはこちら",
+            "応募受付中",
+            "受付中",
+            "募集中",
+            "募集期間",
+            "応募受付期間",
+        ],
+    )
+    if has_closed and not has_strong_open:
         return "closed", "closed signal found on page"
-    if contains_any(text, OPEN_TERMS):
+    if has_strong_open or contains_any(text, OPEN_TERMS):
         return "open", "apply/recruiting signal found on page"
     return "unknown", "no strong open or closed signal"
 

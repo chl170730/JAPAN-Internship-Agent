@@ -56,6 +56,8 @@ class EvidenceVerifier:
             reasons.append("title is too generic or not a role/program title")
         if _looks_like_content_or_advice_page(title_text, text, urls):
             reasons.append("content/advice/interview page is not a job opening")
+        if _looks_business_only_program_title(title_text):
+            reasons.append("business/consulting program is outside SE/MLE/Agent scope")
         if not _has_role_or_program_title_signal(title_text):
             reasons.append("title does not identify a technical internship role or program")
         if not contains_any(text, INTERNSHIP_TERMS):
@@ -158,6 +160,39 @@ def _looks_like_content_or_advice_page(title: str, text: str, urls: list[str]) -
     if contains_any(title, seminar_markers) and not contains_any(text[:2500], ["募集要項", "応募資格", "course name", "job description", "jd code"]):
         return True
     return False
+
+
+def _looks_business_only_program_title(title: str) -> bool:
+    business_terms = [
+        "consulting",
+        "コンサルティング",
+        "経営戦略",
+        "business",
+        "ビジネス",
+        "sales",
+        "営業",
+        "marketing",
+        "マーケティング",
+        "総合職",
+    ]
+    technical_terms = [
+        "it",
+        "itソリューション",
+        "dx",
+        "security",
+        "セキュリティ",
+        "engineer",
+        "エンジニア",
+        "software",
+        "machine learning",
+        "データ",
+        "ai",
+        "tech camp",
+        "夏の陣",
+        "r&d",
+        "研究開発",
+    ]
+    return contains_any(title, business_terms) and not contains_any(title, technical_terms)
 
 
 def _has_role_or_program_title_signal(title: str) -> bool:

@@ -142,6 +142,13 @@ def test_rakuten_engineer_recruiting_page_is_treated_as_internship_index() -> No
     assert guarded.page_type == "internship_program"
     assert guarded.recommended_action == "select_next_links"
 
+    guarded_action = _guard_page_classification(
+        page,
+        PageClassification(page_type="internship_program", has_target_info=True, should_continue=True, recommended_action="extract_jobs"),
+    )
+    assert guarded_action.page_type == "internship_program"
+    assert guarded_action.recommended_action == "select_next_links"
+
 
 def test_rakuten_engineer_event_links_are_selected_from_mixed_index() -> None:
     selected = DecisionEngine()._select_links_fallback(

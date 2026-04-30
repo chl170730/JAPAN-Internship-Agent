@@ -10,6 +10,10 @@ import uvicorn
 from app.core.config import get_settings
 from app.core.audit import audit_existing_jobs
 from app.core.db import Database
+from app.core.digest import build_page_digest
+from app.core.fetcher import PageFetcher
+from app.core.fixture_probe import probe_fixture
+from app.core.llm_health import check_llm_health
 from app.core.llm_probe import probe_url
 from app.core.pipeline import InternshipSearchPipeline, pipeline_status
 from app.core.report import generate_report
@@ -49,10 +53,26 @@ def build_parser() -> argparse.ArgumentParser:
     crawl = subparsers.add_parser("crawl-source", help="Refresh one confirmed source by source id")
     crawl.add_argument("source_id", type=int)
 
+    subparsers.add_parser("seed-test-sources", help="Seed 5 official company URLs for smoke testing")
+
+    probe_digest = subparsers.add_parser("probe-digest", help="Fetch a URL and print the PageDigest used by the agent")
+    probe_digest.add_argument("url")
+
+    replay = subparsers.add_parser("replay-run", help="Replay the source associated with a previous run")
+    replay.add_argument("run_id", type=int)
+
     probe = subparsers.add_parser("llm-probe-url", help="Compare local LLM and API LLM decisions on one fetched URL")
     probe.add_argument("url")
     probe.add_argument("--company", default="Rakuten")
     probe.add_argument("--provider", choices=["local", "api", "both"], default="both")
+
+    fixture_probe = subparsers.add_parser("llm-fixture-probe", help="Test LLM JSON contract against a saved crawler-output fixture")
+    fixture_probe.add_argument("fixture", help="Fixture name such as rakuten, or path to a fixture JSON file")
+    fixture_probe.add_argument("--provider", choices=["local", "api"], default="local")
+    fixture_probe.add_argument("--allow-repair", action="store_true", help="Allow JSON repair to count as passing")
+
+    llm_health = subparsers.add_parser("llm-health", help="Check whether the configured LLM endpoint is reachable and can return minimal JSON")
+    llm_health.add_argument("--provider", choices=["local", "api"], default="local")
 
     report = subparsers.add_parser("report", help="Generate markdown report")
     report.add_argument("--date", default="")
@@ -107,9 +127,34 @@ def main() -> None:
         outcome = asyncio.run(pipeline.crawl_source(args.source_id))
         print(outcome.model_dump())
         return
+    if args.command == "seed-test-sources":
+        print({"source_ids": db.seed_test_sources()})
+        return
+    if args.command == "probe-digest":
+        async def _probe():
+            page = await PageFetcher(settings).fetch(args.url)
+            digest = build_page_digest(page, settings)
+            return {"page": page.model_dump(exclude={"html"}), "digest": digest.model_dump()}
+
+        print(json.dumps(asyncio.run(_probe()), ensure_ascii=False, indent=2))
+        return
+    if args.command == "replay-run":
+        run = db.get_run(args.run_id)
+        if not run or not run.get("source_id"):
+            print({"error": "run not found or has no source_id"})
+            return
+        outcome = asyncio.run(pipeline.crawl_source(int(run["source_id"])))
+        print(outcome.model_dump())
+        return
     if args.command == "llm-probe-url":
         providers = ["local", "api"] if args.provider == "both" else [args.provider]
         print(json.dumps(asyncio.run(probe_url(args.company, args.url, providers=providers, settings=settings)), ensure_ascii=False, indent=2))
+        return
+    if args.command == "llm-fixture-probe":
+        print(json.dumps(asyncio.run(probe_fixture(args.fixture, provider=args.provider, settings=settings, strict_json=not args.allow_repair)), ensure_ascii=False, indent=2))
+        return
+    if args.command == "llm-health":
+        print(json.dumps(asyncio.run(check_llm_health(provider=args.provider, settings=settings)), ensure_ascii=False, indent=2))
         return
     if args.command == "collect":
         print(asyncio.run(pipeline.collect_enabled_sources()))

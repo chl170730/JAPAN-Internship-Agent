@@ -22,6 +22,12 @@ PageType = Literal[
 RecommendedAction = Literal["extract_jobs", "select_next_links", "stop_this_branch", "mark_no_openings", "manual_review"]
 OutcomeStatus = Literal[
     "found_openings",
+    "strong_no_opening",
+    "uncertain_need_retry",
+    "technical_incomplete",
+    "recruiting_page_found_need_detail_retry",
+    "manual_review_needed",
+    "blocked_or_login_required",
     "no_openings_found",
     "recruiting_page_found_but_no_specific_openings",
     "login_required",
@@ -80,6 +86,57 @@ class ExtractedLink(BaseModel):
     text: str = ""
 
 
+class PageBlock(BaseModel):
+    block_id: str
+    heading: str = ""
+    text: str = ""
+    links: list[ExtractedLink] = Field(default_factory=list)
+    score: float = 0.0
+    reasons: list[str] = Field(default_factory=list)
+    noise: bool = False
+
+
+class DigestLink(BaseModel):
+    url: str
+    text: str = ""
+    context: str = ""
+    score: float = 0.0
+    reasons: list[str] = Field(default_factory=list)
+    accepted: bool = True
+
+
+class CandidateAction(BaseModel):
+    text: str = ""
+    selector: str = ""
+    role: str = ""
+    score: float = 0.0
+    reasons: list[str] = Field(default_factory=list)
+
+
+class PageDigest(BaseModel):
+    url: str
+    final_url: str
+    title: str = ""
+    rendered: bool = False
+    render_method: str = "httpx"
+    page_text_chars: int = 0
+    high_signal_blocks: list[PageBlock] = Field(default_factory=list)
+    candidate_links: list[DigestLink] = Field(default_factory=list)
+    candidate_actions: list[CandidateAction] = Field(default_factory=list)
+    open_signals: list[str] = Field(default_factory=list)
+    closed_signals: list[str] = Field(default_factory=list)
+    noise_removed: list[str] = Field(default_factory=list)
+    network_json_candidates: list[str] = Field(default_factory=list)
+    uncertainties: list[str] = Field(default_factory=list)
+
+    def compact_text(self, max_chars: int = 8000) -> str:
+        parts: list[str] = []
+        for block in self.high_signal_blocks:
+            heading = f"{block.heading} " if block.heading else ""
+            parts.append(f"{heading}{block.text}")
+        return " ".join(parts)[:max_chars]
+
+
 class FetchedPage(BaseModel):
     url: str
     final_url: str
@@ -90,6 +147,8 @@ class FetchedPage(BaseModel):
     html: str = ""
     links: list[ExtractedLink] = Field(default_factory=list)
     error: str = ""
+    rendered: bool = False
+    render_method: str = "httpx"
 
 
 class EvidenceItem(BaseModel):
@@ -155,6 +214,40 @@ class LinkDecisionTrace(BaseModel):
     depth: int = 0
 
 
+class DigestTrace(BaseModel):
+    url: str
+    rendered: bool = False
+    render_method: str = "httpx"
+    block_count: int = 0
+    link_count: int = 0
+    action_count: int = 0
+    top_blocks_json: str = ""
+    top_links_json: str = ""
+    open_signals_json: str = ""
+    closed_signals_json: str = ""
+    noise_removed_json: str = ""
+    uncertainties_json: str = ""
+
+
+class FrontierEventTrace(BaseModel):
+    from_url: str = ""
+    to_url: str = ""
+    link_text: str = ""
+    priority: float = 0.0
+    accepted: bool = False
+    reason: str = ""
+    event_type: str = "candidate"
+    depth: int = 0
+
+
+class RetryAttemptTrace(BaseModel):
+    attempt: int
+    trigger: str
+    action: str
+    reason: str = ""
+    queued_urls: list[str] = Field(default_factory=list)
+
+
 class JobCandidateTrace(BaseModel):
     source_url: str
     title: str = ""
@@ -171,12 +264,16 @@ class RunDebugReport(BaseModel):
     page_visits: list[PageVisitTrace] = Field(default_factory=list)
     link_decisions: list[LinkDecisionTrace] = Field(default_factory=list)
     job_candidates: list[JobCandidateTrace] = Field(default_factory=list)
+    digests: list[DigestTrace] = Field(default_factory=list)
+    frontier_events: list[FrontierEventTrace] = Field(default_factory=list)
+    retry_attempts: list[RetryAttemptTrace] = Field(default_factory=list)
     open_signals: list[str] = Field(default_factory=list)
     close_signals: list[str] = Field(default_factory=list)
     frontier_left: list[CrawlCandidate] = Field(default_factory=list)
     checked_urls: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     verifier_notes: list[str] = Field(default_factory=list)
+    termination_reason: str = ""
 
 
 class SearchOutcome(BaseModel):

@@ -6,11 +6,14 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import Settings, get_settings
-from app.core.llm import LLMUnavailable, LocalLLM
+from app.core.llm import LLMUnavailable, LocalLLM, OpenAICompatibleLLM, api_llm
 from app.core.models import (
+    DigestLink,
     ExtractedLink,
     FetchedPage,
     JobOpening,
+    PageBlock,
+    PageDigest,
     PageClassification,
     SearchQueryPlan,
     SearchResult,
@@ -34,17 +37,18 @@ from app.core.text_rules import (
     has_strong_internship_context,
     is_target_job_text,
 )
-from app.core.url_rules import looks_like_job_board_noise, looks_like_recruiting_url
+from app.core.url_rules import looks_like_job_board_noise, looks_like_recruiting_url, normalize_url
 
 
-JSON_ONLY = "Return strict JSON only. No markdown, no commentary."
+JSON_ONLY = "Return strict JSON only. Output exactly one JSON object. No markdown, no commentary, no empty response."
 
 
 class DecisionEngine:
-    def __init__(self, settings: Settings | None = None, llm: LocalLLM | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, llm: OpenAICompatibleLLM | None = None) -> None:
         self.settings = settings or get_settings()
-        self.llm = llm or LocalLLM(self.settings)
+        self.llm = llm or _decision_llm(self.settings)
         self.notes: list[str] = []
+        self.llm_diagnostics_history: list[dict[str, Any]] = []
         self.llm_disabled = False
 
     async def generate_queries(self, company: str) -> SearchQueryPlan:
@@ -72,7 +76,7 @@ Schema: {{"queries": ["..."]}}"""
             if japanese_queries:
                 return SearchQueryPlan(company_query=company, queries=japanese_queries[:10])
         except Exception as exc:
-            self._note_or_raise(f"LLM query generation unavailable; using deterministic queries: {exc}", disable_llm=isinstance(exc, LLMUnavailable))
+            self._note_or_raise(f"LLM query generation unavailable; using deterministic queries: {exc}", disable_llm=_should_disable_llm_after_failure(exc))
         return SearchQueryPlan(company_query=company, queries=_deterministic_queries(company))
 
     async def rank_search_results(self, company: str, results: list[SearchResult]) -> list[SourceCandidate]:
@@ -96,7 +100,7 @@ Schema: {{"candidates":[{{"url":"...","title":"...","snippet":"...","source_type
             if candidates:
                 return _merge_candidates(candidates, fallback)[:8]
         except Exception as exc:
-            self._note_or_raise(f"LLM search ranking unavailable; using deterministic ranking: {exc}", disable_llm=isinstance(exc, LLMUnavailable))
+            self._note_or_raise(f"LLM search ranking unavailable; using deterministic ranking: {exc}", disable_llm=_should_disable_llm_after_failure(exc))
         return fallback
 
     async def classify_page(self, company: str, page: FetchedPage) -> PageClassification:
@@ -121,8 +125,33 @@ Schema: {{"page_type":"official_recruiting_home|job_list|job_detail|internship_p
             classification = _coerce_page_classification(payload)
             return _guard_page_classification(page, classification)
         except Exception as exc:
-            self._note_or_raise(f"LLM page classification unavailable; using deterministic classification: {exc}", disable_llm=isinstance(exc, LLMUnavailable))
+            self._note_or_raise(f"LLM page classification unavailable; using deterministic classification: {exc}", disable_llm=_should_disable_llm_after_failure(exc))
             return self._classify_page_fallback(page)
+
+    async def classify_digest(self, company: str, page: FetchedPage, digest: PageDigest) -> PageClassification:
+        if self.__class__.classify_page is not DecisionEngine.classify_page:
+            return await self.classify_page(company, page)
+        fallback = self._classify_page_fallback(_digest_as_page(page, digest))
+        if _digest_classification_is_decisive(fallback, digest):
+            return fallback
+        system = f"""{JSON_ONLY}
+Classify one crawled PageDigest for a Japan SE/MLE/Agent internship search.
+Use only the provided digest evidence. Distinguish true no-opening evidence from technical uncertainty.
+Schema: {{"page_type":"official_recruiting_home|job_list|job_detail|internship_program|event_or_seminar|new_grad_page|no_openings|login_required|external_ats_redirect|irrelevant|unknown","has_target_info":true,"should_continue":true,"confidence":0.0,"evidence_text":"short quote/paraphrase","recommended_action":"extract_jobs|select_next_links|stop_this_branch|mark_no_openings|manual_review"}}"""
+        user = _json_payload(
+            {
+                "task": "classify_page_digest",
+                "company": company,
+                "digest": _digest_payload(digest),
+            }
+        )
+        try:
+            payload = await self._json_chat(system, user)
+            classification = _coerce_page_classification(payload)
+            return _guard_page_classification(_digest_as_page(page, digest), classification)
+        except Exception as exc:
+            self._note_or_raise(f"LLM digest classification unavailable; using deterministic classification: {exc}", disable_llm=_should_disable_llm_after_failure(exc))
+            return self._classify_page_fallback(_digest_as_page(page, digest))
 
     async def select_links(self, company: str, page: FetchedPage, links: list[ExtractedLink]) -> list[SelectedLink]:
         candidates = links[:80]
@@ -148,10 +177,37 @@ Schema: {{"selected_links":[{{"url":"...","score":0.0,"reason":"..."}}]}}"""
             selected = [SelectedLink.model_validate(item) for item in payload.get("selected_links", [])]
             selected = [item for item in selected if item.score >= self.settings.min_link_score]
             if selected:
-                return sorted(selected, key=lambda item: item.score, reverse=True)[: self.settings.max_links_per_page]
+                return _merge_selected_links(selected, self._select_links_fallback(links), self.settings.max_links_per_page)
         except Exception as exc:
-            self._note_or_raise(f"LLM link selection unavailable; using deterministic link scoring: {exc}", disable_llm=isinstance(exc, LLMUnavailable))
+            self._note_or_raise(f"LLM link selection unavailable; using deterministic link scoring: {exc}", disable_llm=_should_disable_llm_after_failure(exc))
         return self._select_links_fallback(links)
+
+    async def select_digest_links(self, company: str, page: FetchedPage, digest: PageDigest) -> list[SelectedLink]:
+        if self.__class__.select_links is not DecisionEngine.select_links:
+            return await self.select_links(company, page, page.links)
+        fallback = _selected_from_digest(digest, self.settings.max_links_per_page)
+        if _has_decisive_digest_frontier(fallback):
+            return fallback
+        system = f"""{JSON_ONLY}
+Select next URLs from a PageDigest frontier. Prefer details with internship/open/technical evidence.
+Reject broad navigation, history-only, interview, video, news, IR, sustainability, FAQ, and footer links.
+Schema: {{"selected_links":[{{"url":"...","score":0.0,"reason":"..."}}]}}"""
+        user = _json_payload(
+            {
+                "task": "select_digest_frontier_links",
+                "company": company,
+                "digest": _digest_payload(digest),
+            }
+        )
+        try:
+            payload = await self._json_chat(system, user)
+            selected = [SelectedLink.model_validate(item) for item in payload.get("selected_links", [])]
+            selected = [item for item in selected if item.score >= self.settings.min_link_score]
+            if selected:
+                return _merge_selected_links(selected, fallback, self.settings.max_links_per_page)
+        except Exception as exc:
+            self._note_or_raise(f"LLM digest link selection unavailable; using digest frontier scoring: {exc}", disable_llm=_should_disable_llm_after_failure(exc))
+        return fallback
 
     async def extract_jobs(self, company: str, page: FetchedPage) -> list[JobOpening]:
         preview = clean_text(page.text, 10000)
@@ -179,8 +235,77 @@ Schema: {{"jobs":[{{"company":"...","title":"...","location":"...","category":"S
             if jobs:
                 return jobs
         except Exception as exc:
-            self._note_or_raise(f"LLM job extraction unavailable; using deterministic extraction: {exc}", disable_llm=isinstance(exc, LLMUnavailable))
+            self._note_or_raise(f"LLM job extraction unavailable; using deterministic extraction: {exc}", disable_llm=_should_disable_llm_after_failure(exc))
         return self._extract_jobs_fallback(company, page)
+
+    async def extract_jobs_from_digest(self, company: str, page: FetchedPage, digest: PageDigest) -> list[JobOpening]:
+        if self.__class__.extract_jobs is not DecisionEngine.extract_jobs:
+            return await self.extract_jobs(company, page)
+        fallback_jobs = self._extract_jobs_from_digest_fallback(company, page, digest)
+        if fallback_jobs:
+            return fallback_jobs
+        system = f"""{JSON_ONLY}
+Extract only evidence-backed Japan internship openings for SE, MLE, or AI Agent/LLM product engineering from this PageDigest.
+Do not invent jobs. Split distinct programs in separate high-signal blocks into separate jobs, even when they share one apply/login URL.
+If evidence is technical but incomplete, return [] rather than guessing.
+Schema: {{"jobs":[{{"company":"...","title":"...","location":"...","category":"SE|MLE|Agent|Other","tags":["..."],"status":"open|closed|unknown","source_url":"...","apply_url":"...","summary":"...","skills_requirements":"...","deadline":"...","evidence_text":"...","confidence":0.0}}]}}"""
+        user = _json_payload(
+            {
+                "task": "extract_jobs_from_page_digest",
+                "company": company,
+                "digest": _digest_payload(digest),
+            }
+        )
+        try:
+            payload = await self._json_chat(system, user)
+            jobs = [JobOpening.model_validate(item) for item in payload.get("jobs", [])]
+            jobs = [self._normalize_job(company, page, job) for job in jobs if self._job_is_plausible(job, page)]
+            if jobs:
+                return jobs
+        except Exception as exc:
+            self._note_or_raise(f"LLM digest job extraction unavailable; using deterministic extraction: {exc}", disable_llm=_should_disable_llm_after_failure(exc))
+        return self._extract_jobs_fallback(company, _digest_as_page(page, digest))
+
+    def _extract_jobs_from_digest_fallback(self, company: str, page: FetchedPage, digest: PageDigest) -> list[JobOpening]:
+        jobs: list[JobOpening] = []
+        for block in digest.high_signal_blocks:
+            if block.score < 0.55:
+                continue
+            block_urls = [link.url for link in block.links]
+            text = f"{block.heading} {block.text} {' '.join(block_urls)}"
+            if not has_strong_internship_context(block.heading, page.final_url, text):
+                continue
+            if not is_target_job_text(text, [page.final_url, *block_urls]):
+                continue
+            title = _title_from_digest_block(block, page)
+            if not title or _looks_business_only_internship(title, text):
+                continue
+            category, tags = classify_category(f"{title} {text}")
+            if category == "Other":
+                continue
+            status, reason = infer_open_status(text)
+            if status == "closed":
+                continue
+            source_url = _best_source_link_for_block(block, page.final_url)
+            apply_url = _best_apply_link_from_links(block.links) or _best_apply_link(page) or source_url
+            jobs.append(
+                JobOpening(
+                    company=company,
+                    title=title,
+                    location=_infer_location(text, page.final_url),
+                    category=category,
+                    tags=tags,
+                    status=status,
+                    source_url=source_url,
+                    apply_url=apply_url,
+                    summary=f"Detected target internship program from high-signal page block. Status: {reason}.",
+                    skills_requirements=_infer_skills(text),
+                    deadline=_infer_deadline(text),
+                    evidence_text=clean_text(block.text, 500),
+                    confidence=0.72 if status == "open" else 0.58,
+                )
+            )
+        return _dedupe_job_openings(jobs)
 
     def _rank_search_results_fallback(self, results: list[SearchResult]) -> list[SourceCandidate]:
         candidates: list[SourceCandidate] = []
@@ -216,7 +341,7 @@ Schema: {{"jobs":[{{"company":"...","title":"...","location":"...","category":"S
 
     def _classify_page_fallback(self, page: FetchedPage) -> PageClassification:
         focused_text = _focused_page_text(page)
-        text = f"{page.title} {page.final_url} {focused_text}"
+        text = f"{page.title} {page.final_url} {focused_text} {(page.text or '')[:5000]}"
         evidence = clean_text(focused_text or page.text, 240)
         if _looks_like_internship_index(page, text):
             return PageClassification(page_type="internship_program", has_target_info=True, should_continue=True, confidence=0.74, evidence_text=evidence, recommended_action="select_next_links")
@@ -286,7 +411,7 @@ Schema: {{"jobs":[{{"company":"...","title":"...","location":"...","category":"S
 
     def _extract_jobs_fallback(self, company: str, page: FetchedPage) -> list[JobOpening]:
         focused_text = _focused_page_text(page)
-        text = f"{page.title} {focused_text}"
+        text = f"{page.title} {page.final_url} {focused_text} {(page.text or '')[:5000]}"
         if not has_strong_internship_context(page.title, page.final_url, page.text):
             return []
         if not is_target_job_text(text, [page.final_url]):
@@ -337,13 +462,31 @@ Schema: {{"jobs":[{{"company":"...","title":"...","location":"...","category":"S
         if disable_llm:
             self.llm_disabled = True
         if self.settings.llm_required:
-            raise LLMUnavailable(note)
+            raise LLMUnavailable(_required_llm_failure_note(note))
         self.notes.append(note)
 
     async def _json_chat(self, system: str, user: str) -> dict[str, Any]:
         if self.llm_disabled and not self.settings.llm_required:
             raise LLMUnavailable("LLM disabled after a previous failed call in this pipeline run")
-        return await self.llm.json_chat(system, user)
+        payload = await self.llm.json_chat(system, user)
+        self._record_llm_diagnostics()
+        return payload
+
+    def _record_llm_diagnostics(self) -> None:
+        diagnostics = getattr(self.llm, "diagnostics", None)
+        if not callable(diagnostics):
+            return
+        snapshot = dict(diagnostics())
+        if not snapshot:
+            return
+        self.llm_diagnostics_history.append(snapshot)
+        if snapshot.get("json_mode_fallback_used"):
+            self.notes.append("LLM JSON mode was rejected by provider; retried once without response_format.")
+        if snapshot.get("json_repair_attempted"):
+            succeeded = "succeeded" if snapshot.get("json_repair_succeeded") else "failed"
+            preview = str(snapshot.get("raw_preview") or "")[: self.settings.llm_raw_preview_chars]
+            detail = f" raw_preview={preview!r}" if preview else ""
+            self.notes.append(f"LLM JSON repair attempted and {succeeded}.{detail}")
 
 
 def _compact_title(title: str) -> str:
@@ -352,6 +495,57 @@ def _compact_title(title: str) -> str:
         if sep in title:
             title = title.split(sep)[0].strip()
     return title[:120]
+
+
+def _decision_llm(settings: Settings) -> OpenAICompatibleLLM:
+    provider = (settings.decision_llm_provider or "local").strip().lower()
+    if provider == "api":
+        return api_llm(settings)
+    return LocalLLM(settings)
+
+
+def _should_disable_llm_after_failure(exc: Exception) -> bool:
+    if not isinstance(exc, LLMUnavailable):
+        return False
+    message = str(exc).lower()
+    transient_markers = [
+        "timeout",
+        "timed out",
+        "readtimeout",
+        "connecttimeout",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+    ]
+    if any(marker in message for marker in transient_markers):
+        return False
+    fatal_markers = [
+        "base url is not configured",
+        "model is not configured",
+        "connection refused",
+        "connecterror",
+        "endpoint down",
+        "http 401",
+        "http 403",
+        "unauthorized",
+        "forbidden",
+    ]
+    return any(marker in message for marker in fatal_markers)
+
+
+def _required_llm_failure_note(note: str) -> str:
+    replacements = {
+        "unavailable; using deterministic queries": "failed before fallback",
+        "unavailable; using deterministic ranking": "failed before fallback",
+        "unavailable; using deterministic classification": "failed before fallback",
+        "unavailable; using deterministic link scoring": "failed before fallback",
+        "unavailable; using deterministic extraction": "failed before fallback",
+    }
+    for old, new in replacements.items():
+        note = note.replace(old, new)
+    return note
 
 
 def _json_payload(payload: dict[str, Any]) -> str:
@@ -402,6 +596,25 @@ def _focused_page_text(page: FetchedPage) -> str:
 
 
 def _looks_business_only_internship(title: str, text: str) -> bool:
+    title_only = title or ""
+    business_title_terms = ["consulting", "コンサルティング", "経営戦略", "business", "ビジネス", "sales", "営業", "marketing", "マーケティング"]
+    strong_title_tech = [
+        "ITソリューション",
+        "IT SOLUTION",
+        "DX",
+        "AI",
+        "セキュリティ",
+        "security",
+        "エンジニア",
+        "engineer",
+        "software",
+        "データ",
+        "machine learning",
+        "tech camp",
+        "夏の陣",
+    ]
+    if contains_any(title_only, business_title_terms) and not contains_any(title_only, strong_title_tech):
+        return True
     if not contains_any(text, ["ビジネス職", "business"]):
         return False
     strong_tech = [
@@ -420,6 +633,154 @@ def _looks_business_only_internship(title: str, text: str) -> bool:
         "software",
     ]
     return not contains_any(f"{title} {text[:2200]}", strong_tech)
+
+
+def _digest_classification_is_decisive(classification: PageClassification, digest: PageDigest) -> bool:
+    if classification.page_type == "no_openings" and digest.closed_signals and not digest.open_signals:
+        return True
+    if classification.page_type in {"job_detail", "job_list", "internship_program", "new_grad_page"} and classification.confidence >= 0.68:
+        return bool(digest.high_signal_blocks or digest.candidate_links or digest.open_signals)
+    if classification.page_type == "login_required":
+        return False
+    return False
+
+
+def _has_decisive_digest_frontier(links: list[SelectedLink]) -> bool:
+    if not links:
+        return False
+    high = [link for link in links if link.score >= 0.55]
+    if not high:
+        return False
+    return any(
+        contains_any(
+            link.url + " " + link.reason,
+            [
+                "internship",
+                "internships",
+                "インターン",
+                "open positions",
+                "jobs",
+                "/contents/internship/",
+                "/graduates/event/",
+                "/graduates/internship/",
+                "it solution",
+                "dx expert",
+                "security",
+                "tech camp",
+                "夏の陣",
+            ],
+        )
+        for link in high
+    )
+
+
+def _title_from_digest_block(block: PageBlock, page: FetchedPage) -> str:
+    heading = _clean_program_title(block.heading)
+    if heading and not _is_generic_digest_heading(heading):
+        return heading
+    text = clean_text(block.text, 900)
+    patterns = [
+        r"Rakuten\s+TECH\s+Camp",
+        r"夏の陣",
+        r"IT\s*SOLUTION\s*/?\s*DX\s*EXPERT",
+        r"IT\s*SOLUTION",
+        r"DX\s*EXPERT",
+        r"SECURITY",
+        r"ITソリューションコース",
+        r"DXエキスパートコース",
+        r"セキュリティコース",
+        r"[A-Za-z0-9/&+ .-]{2,50}\s+Internship",
+        r"[A-Za-z0-9/&+ .-]{2,50}\s+Intern",
+        r"[^\s。]{2,40}インターンシップ",
+        r"[^\s。]{2,40}コース",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.I)
+        if match:
+            return _clean_program_title(match.group(0))
+    if page.title:
+        return _compact_title(page.title)
+    return ""
+
+
+def _clean_program_title(title: str) -> str:
+    title = clean_text(title, 120).strip(" -｜|")
+    title = re.sub(r"\s*VIEW MORE\s*$", "", title, flags=re.I).strip()
+    title = re.sub(r"\s*詳細はこちら\s*$", "", title).strip()
+    return title[:120]
+
+
+def _is_generic_digest_heading(heading: str) -> bool:
+    normalized = heading.strip().lower()
+    generic = {
+        "faq",
+        "よくある質問",
+        "募集要項",
+        "応募方法",
+        "注意事項",
+        "interview",
+        "インターンシップ情報",
+        "internship",
+        "new graduate recruitment at mercari",
+    }
+    if normalized in generic:
+        return True
+    return contains_any(heading, ["technical test", "coding test", "faq", "注意事項", "応募方法"])
+
+
+def _best_source_link_for_block(block: PageBlock, fallback_url: str) -> str:
+    for link in block.links:
+        haystack = f"{link.url} {link.text}"
+        if contains_any(
+            haystack,
+            [
+                "/contents/internship/",
+                "/graduates/event/",
+                "/graduates/internship/",
+                "/jobs/",
+                "/job/",
+                "詳細",
+                "view more",
+                "open positions",
+            ],
+        ):
+            return link.url
+    return fallback_url
+
+
+def _best_apply_link_from_links(links) -> str:
+    for link in links:
+        haystack = f"{link.url} {link.text}".lower()
+        if any(token in haystack for token in ["apply", "entry", "応募", "エントリー", "open positions"]):
+            return link.url
+    return ""
+
+
+def _infer_deadline(text: str) -> str:
+    patterns = [
+        r"\d{4}\.\d{1,2}\.\d{1,2}[^。,\n]{0,40}(?:締切|まで)",
+        r"\d{4}/\d{1,2}/\d{1,2}[^。,\n]{0,40}(?:締切|まで)",
+        r"(?:deadline|締切)[:： ]{0,4}[A-Za-z0-9./年月日（）() -]{4,60}",
+        r"応募受付期間[^。]{0,80}",
+        r"募集期間[^。]{0,80}",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.I)
+        if match:
+            return clean_text(match.group(0), 120)
+    return ""
+
+
+def _dedupe_job_openings(jobs: list[JobOpening]) -> list[JobOpening]:
+    seen: set[str] = set()
+    unique: list[JobOpening] = []
+    for job in jobs:
+        key = "|".join([job.company.lower(), job.title.lower(), normalize_url(job.source_url or "").lower()])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(job)
+    return unique
 
 
 def _looks_like_internship_index(page: FetchedPage, text: str) -> bool:
@@ -477,7 +838,10 @@ def _looks_like_mixed_engineer_internship_index(page: FetchedPage, text: str) ->
 def _guard_page_classification(page: FetchedPage, classification: PageClassification) -> PageClassification:
     focused_text = _focused_page_text(page)
     text = f"{page.title} {page.final_url} {focused_text}"
-    if _looks_like_internship_index(page, text) and classification.page_type in {"job_detail", "no_openings", "unknown"}:
+    if _looks_like_internship_index(page, text) and (
+        classification.page_type in {"job_detail", "internship_program", "no_openings", "unknown"}
+        or classification.recommended_action != "select_next_links"
+    ):
         return PageClassification(
             page_type="internship_program",
             has_target_info=True,
@@ -556,8 +920,78 @@ def _merge_candidates(primary: list[SourceCandidate], secondary: list[SourceCand
     return sorted(by_url.values(), key=lambda item: item.confidence, reverse=True)
 
 
+def _merge_selected_links(primary: list[SelectedLink], secondary: list[SelectedLink], limit: int) -> list[SelectedLink]:
+    by_url: dict[str, SelectedLink] = {}
+    for link in [*primary, *secondary]:
+        key = link.url.rstrip("/")
+        current = by_url.get(key)
+        if current is None or link.score > current.score:
+            by_url[key] = link
+    return sorted(by_url.values(), key=lambda item: item.score, reverse=True)[:limit]
+
+
+def _selected_from_digest(digest: PageDigest, limit: int) -> list[SelectedLink]:
+    selected = [
+        SelectedLink(url=link.url, score=link.score, reason="Digest evidence score: " + ", ".join(link.reasons[:4]))
+        for link in digest.candidate_links
+        if link.accepted
+    ]
+    return sorted(selected, key=lambda item: item.score, reverse=True)[:limit]
+
+
+def _digest_payload(digest: PageDigest) -> dict[str, Any]:
+    return {
+        "url": digest.final_url,
+        "title": digest.title,
+        "rendered": digest.rendered,
+        "render_method": digest.render_method,
+        "high_signal_blocks": [
+            {
+                "heading": block.heading,
+                "text": block.text,
+                "score": block.score,
+                "reasons": block.reasons,
+                "links": [link.model_dump() for link in block.links[:8]],
+            }
+            for block in digest.high_signal_blocks
+        ],
+        "candidate_links": [link.model_dump() for link in digest.candidate_links],
+        "candidate_actions": [action.model_dump() for action in digest.candidate_actions],
+        "open_signals": digest.open_signals,
+        "closed_signals": digest.closed_signals,
+        "uncertainties": digest.uncertainties,
+        "network_json_candidates": digest.network_json_candidates[:4],
+    }
+
+
+def _digest_as_page(page: FetchedPage, digest: PageDigest) -> FetchedPage:
+    text = " ".join(
+        [
+            page.title,
+            digest.compact_text(9000),
+            " ".join(digest.open_signals),
+            " ".join(digest.closed_signals),
+        ]
+    )
+    links = [ExtractedLink(url=link.url, text=link.text or link.context[:120]) for link in digest.candidate_links]
+    return FetchedPage(
+        url=page.url,
+        final_url=page.final_url,
+        status=page.status,
+        http_status=page.http_status,
+        title=page.title,
+        text=text,
+        html=page.html,
+        links=links,
+        error=page.error,
+        rendered=page.rendered,
+        render_method=page.render_method,
+    )
+
+
 def _coerce_page_classification(payload: dict[str, Any]) -> PageClassification:
     allowed_actions = {"extract_jobs", "select_next_links", "stop_this_branch", "mark_no_openings", "manual_review"}
+    page_type = _coerce_page_type(str(payload.get("page_type", "")).strip())
     action = str(payload.get("recommended_action", "")).strip()
     if action not in allowed_actions:
         for part in action.replace(",", "|").split("|"):
@@ -566,7 +1000,45 @@ def _coerce_page_classification(payload: dict[str, Any]) -> PageClassification:
                 action = part
                 break
     if action not in allowed_actions:
-        page_type = str(payload.get("page_type", "unknown"))
         action = "extract_jobs" if page_type in {"job_detail", "job_list", "internship_program"} else "select_next_links"
-    payload = {**payload, "recommended_action": action}
+    payload = {**payload, "page_type": page_type, "recommended_action": action}
     return PageClassification.model_validate(payload)
+
+
+def _coerce_page_type(page_type: str) -> str:
+    allowed = {
+        "official_recruiting_home",
+        "job_list",
+        "job_detail",
+        "internship_program",
+        "event_or_seminar",
+        "new_grad_page",
+        "no_openings",
+        "login_required",
+        "external_ats_redirect",
+        "irrelevant",
+        "unknown",
+    }
+    if page_type in allowed:
+        return page_type
+    aliases = {
+        "job_posting": "job_detail",
+        "job_page": "job_detail",
+        "opening": "job_detail",
+        "position": "job_detail",
+        "job": "job_detail",
+        "jobs": "job_list",
+        "positions": "job_list",
+        "career_home": "official_recruiting_home",
+        "careers_home": "official_recruiting_home",
+        "recruiting_home": "official_recruiting_home",
+        "internship": "internship_program",
+        "internship_index": "internship_program",
+        "event": "event_or_seminar",
+        "seminar": "event_or_seminar",
+        "new_grad": "new_grad_page",
+        "new_graduate": "new_grad_page",
+        "closed": "no_openings",
+        "not_found": "irrelevant",
+    }
+    return aliases.get(page_type.lower(), "unknown")

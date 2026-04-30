@@ -27,8 +27,37 @@
 <section class="panel" style="margin-top:18px;">
   <h2>Pipeline</h2>
   <p class="summary">{{ status.architecture }}</p>
-  <p class="summary">Search: {{ status.search_provider }} · LLM: {{ status.llm.model }} at {{ status.llm.base_url }}</p>
-  <p class="summary">Limits: depth {{ status.limits.max_depth }}, pages {{ status.limits.max_pages_per_company }}, links/page {{ status.limits.max_links_per_page }}, seconds/company {{ status.limits.max_seconds_per_company }}</p>
+  <p class="summary">Search: {{ status.search_provider }} · Active model: <strong id="active-model-provider">{{ status.llm.provider }}</strong></p>
+  <form class="filters" id="model-provider-form">
+    <label>Decision Model
+      <select name="provider">
+        <option value="local" {% if status.llm.provider == "local" %}selected{% endif %}>Local</option>
+        <option value="api" {% if status.llm.provider == "api" %}selected{% endif %}>Remote API</option>
+      </select>
+    </label>
+    <label>Apply <button type="submit" class="secondary">Use Selected Model</button></label>
+  </form>
+  <p class="summary">
+    Local:
+    <span class="pill">{{ "configured" if status.llm.local.configured else "not configured" }}</span>
+    <a href="{{ status.llm.local.base_url }}" target="_blank" rel="noreferrer">{{ status.llm.local.model }} at {{ status.llm.local.base_url }}</a>
+    <br>
+    Remote:
+    <span class="pill">{{ "configured" if status.llm.api.configured else "not configured" }}</span>
+    {% if status.llm.api.base_url %}
+      <a href="{{ status.llm.api.base_url }}" target="_blank" rel="noreferrer">{{ status.llm.api.model or "API model" }} at {{ status.llm.api.base_url }}</a>
+    {% else %}
+      <span>API_LLM_BASE_URL not set</span>
+    {% endif %}
+    <br>
+    Status: <a href="/api/status" target="_blank" rel="noreferrer">/api/status</a>
+  </p>
+  <p class="summary" id="model-provider-feedback"></p>
+  <p class="summary">
+    Limits: depth {{ status.limits.max_depth }}, pages {{ status.limits.max_pages_per_company }},
+    links/page {{ status.limits.max_links_per_page }}, seconds/company {{ status.limits.max_seconds_per_company }},
+    retries {{ status.limits.max_retry_attempts }}, render {{ status.limits.browser_fallback }}
+  </p>
   <button id="collect-button" class="secondary">Refresh All Confirmed Sources</button>
   <p class="summary" id="collect-feedback"></p>
 </section>
@@ -71,6 +100,27 @@
 
 <script>
 (() => {
+  const modelForm = document.getElementById("model-provider-form");
+  const modelFeedback = document.getElementById("model-provider-feedback");
+  modelForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const formData = new FormData(modelForm);
+    const provider = String(formData.get("provider") || "local");
+    modelFeedback.textContent = "Switching model provider...";
+    const response = await fetch("/api/model-provider", {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({ provider })
+    });
+    const payload = await response.json();
+    if (!response.ok) {
+      modelFeedback.textContent = payload.detail || "Model provider switch failed.";
+      return;
+    }
+    document.getElementById("active-model-provider").textContent = payload.provider;
+    modelFeedback.textContent = `Active decision model: ${payload.provider}`;
+  });
+
   const form = document.getElementById("resolve-form");
   const feedback = document.getElementById("resolve-feedback");
   const list = document.getElementById("candidate-list");

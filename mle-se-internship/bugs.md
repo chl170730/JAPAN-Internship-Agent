@@ -755,6 +755,317 @@ python -m app.cli llm-probe-url "https://corp.rakuten.co.jp/careers/graduates/re
 pytest -q
 ```
 
+## 24. 网页端无法选择正式抓取使用本地模型还是远端模型
+
+现象：
+
+- `.env` 能配置 API 模型，但主 crawler 默认仍只走本地模型。
+- 远端模型只能通过 `llm-probe-url` 做诊断，不能从网页上切换正式 resolve/refresh/collect 的 decision model。
+- 用户无法在网页看到当前 active model provider 和两个 endpoint 状态。
+
+原因：
+
+- `DecisionEngine` 默认硬编码 `LocalLLM`。
+- Web app 每次创建 pipeline 时只传固定 settings，没有运行时 provider state。
+- `/companies` 页面只显示本地模型配置。
+
+当前修复：
+
+- 新增 `DECISION_LLM_PROVIDER=local|api` 作为默认 provider。
+- `DecisionEngine` 根据 `settings.decision_llm_provider` 选择 `LocalLLM` 或 API LLM。
+- `/companies` 页面新增 Decision Model 下拉框，可以在 `Local` 和 `Remote API` 间切换。
+- 新增 API：
+
+```bash
+GET /api/model-provider
+POST /api/model-provider
+```
+
+- 网页状态区显示：
+  - 当前 active provider
+  - Local model endpoint/link
+  - Remote API endpoint/link
+  - `/api/status` 状态链接
+- 如果 API 配置不完整，网页切换到 Remote API 会返回明确错误。
+
+验证：
+
+```bash
+pytest -q
+```
+
+## 25. 本地 LLM 返回非 JSON 时只显示 `Expecting value`，无法诊断真实输出
+
+现象：
+
+- `llm-probe-url` 中本地模型不再超时后，仍然在分类、选链接、抽取岗位阶段失败。
+- 错误只显示 `Expecting value: line 1 column 1 (char 0)`，看不出模型是空响应、解释文本、markdown，还是 provider 不支持 JSON mode。
+- 系统因此回退到 deterministic fallback，用户很难判断是 crawler、verifier 还是基座模型能力问题。
+
+原因：
+
+- OpenAI-compatible 调用没有启用可配置 JSON mode。
+- prompt 对“只能输出一个 JSON object”的约束不够集中。
+- `parse_json()` 直接暴露底层 `JSONDecodeError`，没有记录 raw response preview。
+- 本地模型第一次输出非 JSON 后没有做受控 JSON repair。
+
+当前修复：
+
+- 新增配置：
+
+```bash
+LLM_JSON_MODE=auto
+LLM_RAW_PREVIEW_CHARS=500
+LLM_REPAIR_JSON=1
+```
+
+- `json_chat()` 默认发送 `response_format: {"type": "json_object"}`；如果 provider 返回 400/422 且为 `auto`，自动重试一次不带 `response_format`。
+- 所有 JSON prompt 统一追加硬约束：输出必须以 `{` 开始、以 `}` 结束，不能输出 markdown、解释文本或空响应。
+- 新增 `LLMInvalidJSON`，错误中包含：
+  - `content_length`
+  - `raw_preview`
+  - `finish_reason`
+- 第一次非 JSON 响应后追加一次 repair prompt，要求同一模型把上一轮输出转成严格 JSON；repair 失败才回退。
+- `llm-probe-url` 输出新增：
+  - `llm_diagnostics`
+  - `llm_diagnostics_history`
+  - `llm_notes`
+- `/api/status` 显示：
+  - `llm.json_mode`
+  - `llm.repair_json`
+  - `llm.raw_preview_chars`
+
+验证：
+
+```bash
+pytest -q
+python -m app.cli audit-jobs
+python -m app.cli llm-probe-url "https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/" --company Rakuten --provider local
+```
+
+## 26. Rakuten live page fetch 失败时无法隔离 LLM 格式问题和网页访问问题
+
+现象：
+
+- Rakuten 页面真实抓取失败时，`llm-probe-url` 无法继续验证本地/远端模型是否能正确分类页面、选择 internship detail links、输出严格 JSON。
+- 用户只能看到“页面打不开”或空结果，无法判断是 fetcher/network 失败，还是 LLM 没有按 schema 返回。
+
+原因：
+
+- 之前只有 live URL probe，测试路径强依赖外网页面可访问。
+- 没有一个保存下来的“真实爬虫返回值” fixture 可以直接喂给 LLM 决策层。
+- 线上页面打不开时，LLM contract test 被 fetch 阶段挡住。
+
+当前修复：
+
+- 新增 Rakuten crawler fixture：
+
+```bash
+app/config/fixtures/rakuten_recruit_engineer.json
+```
+
+- fixture 模拟 `PageFetcher` 成功返回的 `FetchedPage`：
+  - `final_url`
+  - `title`
+  - `text`
+  - `links`
+  - `http_status`
+- 新增命令：
+
+```bash
+python -m app.cli llm-fixture-probe rakuten --provider local
+python -m app.cli llm-fixture-probe rakuten --provider api
+```
+
+- 该命令绕过真实网页访问，直接测试：
+  - page classification 是否是 `internship_program`
+  - link selection 是否选中两个 2028 internship detail links
+  - 是否输出合法 JSON
+  - 是否触发 JSON repair
+  - raw preview / diagnostics 是否可见
+- 新增 pytest：
+
+```bash
+pytest -q tests/test_llm_fixture_contract.py
+RUN_LLM_CONTRACT_TESTS=1 LLM_CONTRACT_PROVIDER=local pytest -q tests/test_llm_fixture_contract.py
+```
+
+验证：
+
+```bash
+pytest -q
+python -m app.cli llm-fixture-probe rakuten --provider local
+```
+
+## 27. 300 秒超时容易被误判成模型能力不足
+
+现象：
+
+- 用户把 `LOCAL_LLM_TIMEOUT` 提高到 300 秒后，仍然看到 LLM 调用失败。
+- 失败原因可能是：
+  - Ollama 根本没有监听 `127.0.0.1:11434`
+  - 模型没有安装
+  - 模型在加载或推理时超时
+  - 模型响应了但没有输出 JSON
+- 这些情况如果只看“超时/失败”，容易被误判成“模型能力不够”。
+
+当前修复：
+
+- 新增健康检查命令：
+
+```bash
+python -m app.cli llm-health --provider local
+python -m app.cli llm-health --provider api
+```
+
+- 本地模型健康检查会先访问 Ollama native endpoint：
+
+```bash
+http://127.0.0.1:11434/api/tags
+```
+
+- 然后再用 OpenAI-compatible `/v1/chat/completions` 做一个最小 JSON prompt。
+- 输出会明确区分：
+  - `endpoint_reachable=false`：服务没连上，不是模型能力问题
+  - `chat_json_ok=false` 且 raw preview 可见：模型格式问题
+  - `ReadTimeout`：服务接到请求但没有在超时内回答，可能是模型加载/资源/模型过慢
+
+验证：
+
+```bash
+pytest -q
+python -m app.cli llm-health --provider local
+```
+
+## 28. 本地 LLM 返回近义 page_type 或错误 action 时被整步 fallback
+
+现象：
+
+- Rakuten live probe 在 300 秒配置下已经能跑通本地 LLM，但分类阶段返回了 `page_type="job_posting"`。
+- `job_posting` 语义上接近 `job_detail`，但不在系统枚举里，导致 Pydantic validation error，整步退回 deterministic fallback。
+- fixture probe 里本地 LLM 能识别 Rakuten internship 内容并抽出岗位，但把父级/混合 index 页的 `recommended_action` 返回成 `extract_jobs`，不符合系统期望的 `select_next_links`。
+
+原因：
+
+- LLM schema 约束已经要求枚举，但小模型仍会输出自然语言近义枚举。
+- `_coerce_page_classification()` 只修复了 `recommended_action`，没有修复 `page_type` alias。
+- `_guard_page_classification()` 对已识别为 `internship_program` 但 action 错误的 index 页没有强制改回继续进入详情页。
+
+当前修复：
+
+- 为常见 page type alias 增加统一归一化：
+  - `job_posting` / `job_page` / `opening` -> `job_detail`
+  - `jobs` / `positions` -> `job_list`
+  - `recruiting_home` / `career_home` -> `official_recruiting_home`
+  - `internship_index` / `internship` -> `internship_program`
+- 对确定为 internship index 的页面，无论 LLM 返回 `job_detail`、`internship_program` 还是错误 action，都强制走：
+
+```json
+{
+  "page_type": "internship_program",
+  "recommended_action": "select_next_links"
+}
+```
+
+验证：
+
+```bash
+pytest -q
+python -m app.cli llm-fixture-probe rakuten --provider local
+```
+
+## 29. 缺少“详情页 -> LLM 抽取岗位 -> verifier 接受”的测试
+
+现象：
+
+- 之前的 Rakuten fixture 主要验证父级 recruiting/index 页面是否能被分类、是否能选中详情页链接。
+- 但用户真正关心的是：进入详情页后，LLM 是否能抽出正确岗位并通过 verifier 入库。
+- 没有详情页 fixture 时，无法区分：
+  - crawler 没进入详情页
+  - LLM 在详情页抽取失败
+  - verifier 拒绝了 LLM 抽取结果
+
+当前修复：
+
+- 新增详情页 fixture：
+
+```bash
+app/config/fixtures/rakuten_tech_camp_detail.json
+```
+
+- `llm-fixture-probe` 现在会输出并验证：
+  - `extracted_jobs`
+  - `verified_jobs`
+  - verifier rejection reasons
+  - title/category/status/location/deadline/skills/apply_url/evidence 字段是否匹配预期
+
+- 新增命令：
+
+```bash
+python -m app.cli llm-fixture-probe rakuten-tech-camp-detail --provider local
+python -m app.cli llm-fixture-probe rakuten-tech-camp-detail --provider api
+```
+
+- 新增 pytest：
+
+```bash
+RUN_LLM_CONTRACT_TESTS=1 LLM_CONTRACT_PROVIDER=local pytest -q tests/test_llm_fixture_contract.py
+```
+
+验证：
+
+```bash
+pytest -q
+```
+
+## 30. API link selector 选偏导致 Rakuten 父页没有进入 internship 详情页
+
+现象：
+
+- 网页产品流选择 API 模型、确认 Rakuten 官方工程师新卒页后，最近一次 run `37` 显示 `found_openings`，但保存的是错误的 `セキュリティコース`。
+- Debug 里父页的 accepted links 是：
+  - `/careers/engineer/`
+  - `/careers/midcareer/`
+  - `/careers/`
+  - `/careers/graduates/`
+- 真正的 internship detail links：
+  - `/careers/graduates/event/natsunojin-2028joiners/`
+  - `/careers/graduates/event/rakuten-tech-camp-2028joiners/`
+  没有被 API selector 选中。
+- 因为 `MAX_SECONDS_PER_COMPANY=90`，流程在错误分支上耗时后停止。
+
+原因：
+
+- `DecisionEngine.select_links()` 只要 LLM 返回非空结果，就直接信任 LLM，不再合并 deterministic high-signal links。
+- NRI 专用的 `CourseIndexExtractor` 兜底条件过宽，误把 Rakuten 页面全站导航里的 `セキュリティ` 当成 NRI 风格 internship course，生成假 URL：
+
+```text
+https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/contents/internship/security/
+```
+
+当前修复：
+
+- `select_links()` 改为合并：
+  - LLM selected links
+  - deterministic fallback high-signal links
+- 相同 URL 取更高分，再整体按 score 排序，避免 API 模型漏掉页面上显著的 internship detail links。
+- `CourseIndexExtractor` 只在 NRI 这类 cohort course index URL 上启用：
+
+```text
+/recruit/<year>/
+/recruit/<year>/contents/internship/
+```
+
+- Rakuten `/careers/graduates/recruit_engineer/` 不再触发 course index fallback。
+
+验证：
+
+```bash
+pytest -q
+python -m app.cli crawl-source 16
+python -m app.cli debug-run <latest-run-id>
+```
+
 ## 快速排查命令
 
 ```bash
@@ -765,4 +1076,275 @@ python -m app.cli crawl-source 1
 python -m app.cli collect
 python -m app.cli audit-jobs
 pytest -q
+```
+
+## 31. Run 38 进入 Rakuten 详情页后仍未抽取岗位
+
+现象：
+
+- `run 38` 使用 Rakuten 官方工程师新卒页作为 source：
+
+```text
+https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/
+```
+
+- 系统实际已经访问到正确的 2028 internship/event 详情页：
+  - `/careers/graduates/event/natsunojin-2028joiners/`
+  - `/careers/graduates/event/rakuten-tech-camp-2028joiners/`
+- 但最终结果仍是：
+
+```text
+recruiting_page_found_but_no_specific_openings
+job_candidates = []
+```
+
+原因：
+
+- 第一次 API link selection 超时：
+
+```text
+ReadTimeout: request timed out after 60.0s
+```
+
+- 旧逻辑把这次超时当成整轮 LLM 不可用，后续页面分类、链接选择、岗位抽取全部被禁用。
+- 正确详情页被 fallback 规则分类为 `internship_program/select_next_links`，而 pipeline 旧逻辑只在 `job_detail/job_list/extract_jobs` 时抽取岗位，所以没有形成任何候选岗位。
+
+当前修复：
+
+- LLM transient failure 不再关闭整轮 agent：
+  - timeout / 429 / 5xx 只让当前步骤 fallback
+  - 后续页面仍继续尝试 LLM 分类和抽取
+  - fatal config/auth/connection 问题才禁用本轮 LLM
+- `internship_program` 页面如果已经有目标实习证据，也会尝试抽取岗位，同时继续探索子链接。
+- 为避免重新引入 NRI 年度索引页泛化岗位，`/recruit/<year>/` 和 `/recruit/<year>/contents/internship/` 仍由 course index fallback 处理，不直接抽泛化标题。
+- 后续 run 的 debug notes 会记录当前 decision model provider/model，避免再出现“网页选择了 API 但 run 里无法确认”的诊断盲点；不会记录 API key。
+
+验证：
+
+```bash
+pytest -q
+```
+
+结果：
+
+```text
+64 passed, 2 skipped
+```
+
+## 32. Run 41 两个 accepted candidates 被压成一个 job，Role 链接跳到追踪申请页
+
+现象：
+
+- `run 41` 的 `crawl_job_candidates` 中有 2 个 accepted：
+  - `夏の陣 短期インターンシップ`
+  - `Rakuten TECH Camp 長期インターンシップ`
+- 但 `crawl_runs.jobs_found = 1`，`jobs` 表只保留了 1 条。
+- 网页 Jobs 表的 Role 标题链接跳到：
+
+```text
+https://ac.ebis.ne.jp/tr_set.php?...
+```
+
+而不是 Rakuten 官方岗位来源页。
+
+原因：
+
+- pipeline 和数据库都优先用 `apply_url` 做去重键。
+- Rakuten 两个不同 internship 项目共用同一个 `ENTRY` / tracking / login 申请链接，因此被误判为同一条岗位。
+- Jobs 页面 Role 链接优先使用 `apply_url`，所以标题跳到了追踪/申请跳转地址。
+
+当前修复：
+
+- 对明显通用的申请/追踪/登录 URL 不再只用 `apply_url` 去重，改用：
+
+```text
+generic-apply + company + title + location + source_url
+```
+
+- pipeline 内存去重和 SQLite `dedupe_key` 使用一致规则。
+- Jobs 页面 Role 标题固定链接到 `source_url`；如果 `apply_url` 不同，则单独显示 `apply` 链接。
+
+验证：
+
+```bash
+pytest -q
+```
+
+结果：
+
+```text
+67 passed, 2 skipped
+```
+
+## 33. 整体架构仍是 LLM-assisted workflow，缺少 PageDigest、自诊断和早期审计
+
+现象：
+
+- 页面直接以长文本和链接列表交给 LLM，缺少分块和去噪。
+- 局部失败或预算耗尽时容易返回 `0 jobs`，无法区分业务完成还是技术性提前结束。
+- frontier 主要靠链接关键词和 LLM 选择，不能稳定给真实实习详情页高分。
+- verifier 只在岗位抽取后参与，浪费 token 和抓取预算。
+- run outcome 过于二元，难以表达 need retry / manual review / technical incomplete。
+
+原因：
+
+- 主流程仍是线性 workflow：
+
+```text
+fetch → classify → select links → extract → verify → save
+```
+
+而不是以证据为中心的 agent loop。
+
+当前修复：
+
+- 新增 `PageDigest`：
+  - 去噪 header/footer/nav/script/cookie/search/language
+  - 按 section/card/li/table row 分块
+  - 记录 high-signal blocks、candidate links/actions、open/closed signals、uncertainties
+- 新增 `EvidenceScorer`，在访问链接和抽岗位前做早期审计。
+- pipeline 改为 digest-first：
+
+```text
+fetch/render → digest → early audit → classify_digest → extract_jobs_from_digest → select_digest_links → verifier → outcome diagnosis
+```
+
+- frontier audit 记录 queued/rejected reason，run 页面展示 frontier events。
+- 新增 retry trace 和更细 outcome：
+  - `strong_no_opening`
+  - `uncertain_need_retry`
+  - `technical_incomplete`
+  - `recruiting_page_found_need_detail_retry`
+  - `manual_review_needed`
+  - `blocked_or_login_required`
+- Playwright 作为 `BROWSER_FALLBACK=auto` 的受控 render fallback，只点击高分非提交类控件。
+- 新增 CLI：
+
+```bash
+python -m app.cli probe-digest URL
+python -m app.cli replay-run RUN_ID
+python -m app.cli seed-test-sources
+```
+
+验证：
+
+```bash
+pytest -q
+```
+
+结果：
+
+```text
+71 passed, 2 skipped
+```
+
+## 34. 当前 Codex 沙箱无法完成 live smoke，DNS 失败不能被误报为无岗位
+
+现象：
+
+- 在本次重构验证中执行：
+
+```bash
+BROWSER_FALLBACK=never MAX_RENDER_SECONDS=5 python -m app.cli probe-digest https://global.rakuten.com/corp/careers/graduates/recruit_engineer/
+```
+
+- 返回 `fetch_failed`，错误为：
+
+```text
+[Errno 8] nodename nor servname provided, or not known
+```
+
+结论：
+
+- 这表示当前执行沙箱无法解析外部域名，不能用这次 live probe 判断 agent 是否找不到岗位。
+- 系统应把这类结果归入 `technical_incomplete` / fetch failure evidence，而不是 `strong_no_opening`。
+
+当前状态：
+
+- `probe-digest` 已能输出空 digest 和 uncertainty：
+  - `fetch status is fetch_failed`
+  - `no high-signal content block extracted`
+- live 5 公司验证需要在用户本机终端网络可用时运行。
+
+## 35. 五个官方测试源 refresh 仍抓不到有效岗位
+
+现象：
+
+- Rakuten 页面被误判为 `login_required`，原因是页面导航或隐藏文案里出现 `login/sign in`，fetcher 就把整页当成登录页。
+- Mercari 页面已经包含 `See open positions` 和 `employment_type=internships+new-graduate-hiring`，但 frontier 错误选择了 engineering tech stack。
+- NRI 年度页已经把 IT / DX / Security 技术课程排进 frontier，但本地 LLM 链接选择/抽取调用耗尽 180 秒预算，实际只访问了 consulting。
+- NRI consulting 被 verifier 接受为 SE，说明业务/咨询类课程没有在审计层被足够早地拒绝。
+
+原因：
+
+- `login_required` 检测过宽。
+- noise 关键词里使用了裸字符串 `ir`，导致 `hiring` 这类正常招聘 URL 被误判为 IR/noise。
+- frontier 分数没有区分技术课程和 consulting 课程，同分时按页面顺序先访问 consulting。
+- digest 链接选择优先调用 LLM，本地模型慢或返回 schema 不完整时会浪费整轮预算。
+
+当前修复：
+
+- login 判断改为只在明确 `login required/authentication required` 或短登录页 URL 中触发。
+- 外部 ATS 白名单加入 `workable.com` / `apply.workable.com`。
+- 移除裸 `ir` noise，改为 `investor relations` / `/ir/`。
+- link scorer 对 `open positions`、`employment_type=internships`、IT/DX/Security/Tech Camp/夏の陣加权，对 consulting/business-only 课程降权。
+- `classify_digest` / `select_digest_links` / `extract_jobs_from_digest` 改成确定性高证据优先，证据不足才调用 LLM。
+- verifier 新增 business/consulting program 拒绝。
+- 已用 `audit-jobs --prune` 删除旧的 NRI consulting 脏岗位。
+
+新增测试：
+
+- Rakuten 页面有 login 导航时不再标成 login required。
+- Mercari `See open positions` 排名高于 technology stack。
+- NRI IT/DX/Security 排名高于 consulting。
+- Rakuten 父页能从两个 program card 拆出 `夏の陣` 和 `Rakuten TECH Camp`。
+
+验证：
+
+```text
+75 passed, 2 skipped
+```
+
+## 36. Retry 只是记录建议，没有真正驱动 agent 继续运行
+
+现象：
+
+- run6 从 `https://working.nri.co.jp/recruit/` 开始，只访问了一个泛招聘入口页。
+- 页面中存在 `https://working.nri.co.jp/recruit/2028/`，link text 为 `2028年卒向け採用サイトをオープンしました。`
+- LLM 返回 schema 不完整：
+  - `JobOpening` 缺少 `company` / `source_url`
+  - `SelectedLink` 缺少 `score`
+- deterministic fallback 没有把 `/recruit/2028/` 加入 frontier。
+- 系统返回 `uncertain_need_retry` 后结束，说明 retry 只是 outcome/trace，不是实际动作。
+
+原因：
+
+- 主循环只在现有 frontier 非空时运行。
+- frontier 为空时没有进入 self-diagnosis 阶段。
+- `RetryAttemptTrace` 只保存“应该 retry”，没有重新入队 URL。
+- 泛招聘入口 `/recruit/` 会先尝试 LLM 抽岗位/选链接，容易被慢模型或坏 JSON 拖住。
+
+当前修复：
+
+- 新增 self-recovery frontier：
+  - 从 raw page links、digest links、推断 cohort root 中重新挖候选 URL。
+  - 对 `/recruit/2028/`、`/contents/internship/`、`2028年卒`、`新卒採用サイト`、`採用サイトをオープン` 等信号加权。
+  - 对 people/culture、社長メッセージ、woman、パンフレット、FAQ、news/blog 等内容页降权。
+- self-recovery 不是只写 trace，会实际 enqueue `CrawlCandidate` 并继续抓取。
+- 当泛入口页没有明确 opening 证据时，跳过 LLM job extraction。
+- 当页面存在高置信 recovery link 时，跳过 LLM link selection，直接让 self-recovery 接管。
+- run trace 中记录：
+  - `RetryAttemptTrace(action="enqueue_recovery_links")`
+  - `FrontierEventTrace(event_type="self_recovery_queued")`
+  - `self_recovery_enqueued` verifier note
+
+新增测试：
+
+- 从 NRI 泛入口 `https://working.nri.co.jp/recruit/` 开始，即使 LLM 不选链接、不抽岗位，也必须自动进入 `/recruit/2028/`。
+- 进入 `/recruit/2028/` 后通过 course index fallback 抽出 IT / DX / Security 三个技术 internship，并拒绝 consulting。
+
+验证：
+
+```text
+76 passed, 2 skipped
 ```

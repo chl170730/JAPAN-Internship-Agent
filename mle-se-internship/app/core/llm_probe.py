@@ -61,6 +61,8 @@ async def _probe_provider(company: str, page: FetchedPage, provider: ProbeProvid
     return {
         "configured": True,
         "llm": llm.status(),
+        "llm_diagnostics": llm.diagnostics(),
+        "llm_diagnostics_history": engine.llm_diagnostics_history,
         "llm_notes": engine.notes,
         "llm_disabled": engine.llm_disabled,
         "classification": classification.model_dump(),

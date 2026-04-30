@@ -1,0 +1,41 @@
+{
+  "id": "rakuten_tech_camp_detail",
+  "company": "Rakuten",
+  "description": "Simulated PageFetcher output for Rakuten TECH Camp 2028 long internship detail page.",
+  "page": {
+    "url": "https://corp.rakuten.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/",
+    "final_url": "https://corp.rakuten.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/",
+    "status": "ok",
+    "http_status": 200,
+    "title": "Rakuten TECH Camp | 2028年入社向け 長期インターンシップ | 楽天グループ株式会社",
+    "text": "Rakuten TECH Camp 2028年入社向け 長期インターンシップ。楽天グループのエンジニア職に興味を持つ学生を対象にした長期インターンシップです。募集職種 Software Engineer, Backend Engineer, Frontend Engineer, Platform Engineer, AI Engineer, Data Engineer, Machine Learning Engineer。勤務地 東京 またはオンライン。応募資格 2028年入社予定の大学生、大学院生、高専生。開発経験、プログラミング経験、Webアプリケーション、データ構造、アルゴリズムへの関心がある方。使用技術 Python, Java, Go, JavaScript, TypeScript, React, SQL, AWS, Machine Learning。募集期間 第1期 2026年4月24日 9:00 AM から 2026年5月7日 9:00 AM まで。選考プロセス 書類選考、オンライン面接。エントリーはこちら。応募受付中。過去募集終了した2027年入社向けイベントとは異なり、こちらは2028年入社向けの募集です。",
+    "html": "",
+    "links": [
+      {
+        "url": "https://corp.rakuten.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/entry/",
+        "text": "エントリーはこちら"
+      },
+      {
+        "url": "https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/",
+        "text": "エンジニア職募集ページへ戻る"
+      }
+    ],
+    "error": ""
+  },
+  "expected": {
+    "classification_page_type": "job_detail",
+    "recommended_action": "extract_jobs",
+    "min_extracted_jobs": 1,
+    "min_verified_jobs": 1,
+    "job_must_match": {
+      "title_contains_any": ["Rakuten TECH Camp", "Software Engineer", "長期インターンシップ"],
+      "category": "SE",
+      "status": "open",
+      "location_contains_any": ["Tokyo", "東京", "Japan", "Online"],
+      "deadline_contains": "2026",
+      "skills_include_any": ["Python", "Java", "Go", "JavaScript", "TypeScript", "Machine Learning"],
+      "apply_url_contains": "entry",
+      "evidence_contains_any": ["募集期間", "応募受付中", "エントリー"]
+    }
+  }
+}

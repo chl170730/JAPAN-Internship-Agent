@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from urllib.parse import urljoin
 
@@ -116,6 +117,10 @@ class CourseIndexExtractor:
 
 def _looks_like_course_index(page: FetchedPage) -> bool:
     haystack = f"{page.title} {page.final_url} {page.text}"
+    url_lower = (page.final_url or "").lower()
+    is_cohort_index_url = bool(re.search(r"/recruit/\d{4}/?$", url_lower)) or bool(re.search(r"/recruit/\d{4}/contents/internship/?$", url_lower))
+    if not is_cohort_index_url:
+        return False
     return contains_any(haystack, ["2028年卒", "2028卒", "インターンシップ情報", "応募受付", "VIEW MORE", "コース"])
 
 

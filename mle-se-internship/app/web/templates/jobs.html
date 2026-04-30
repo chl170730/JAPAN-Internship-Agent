@@ -46,9 +46,12 @@
       <tr>
         <td>{{ job.company }}<br><span class="pill">{{ job.category }}</span></td>
         <td>
-          <a href="{{ job.apply_url or job.source_url }}" target="_blank" rel="noreferrer">{{ job.title }}</a>
+          <a href="{{ job.source_url }}" target="_blank" rel="noreferrer">{{ job.title }}</a>
           <p class="summary">{{ job.location }}</p>
           <p class="summary">{{ job.summary }}</p>
+          {% if job.apply_url and job.apply_url != job.source_url %}
+          <p class="summary"><a href="{{ job.apply_url }}" target="_blank" rel="noreferrer">apply</a></p>
+          {% endif %}
         </td>
         <td><span class="pill">{{ job.status }}</span><br><span class="summary">confidence {{ "%.2f"|format(job.confidence) }}</span></td>
         <td>{{ job.skills_requirements or "Unknown" }}</td>

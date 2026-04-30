@@ -45,7 +45,7 @@ class PageFetcher:
         links = extract_links(html, final_url)
         status = "ok"
         lower = text.lower()
-        if "login" in lower and ("required" in lower or "sign in" in lower):
+        if _looks_login_required_page(lower, final_url):
             status = "login_required"
         return FetchedPage(
             url=requested_url,
@@ -59,12 +59,18 @@ class PageFetcher:
         )
 
     def _needs_browser_fallback(self, page: FetchedPage) -> bool:
+        if (self.settings.browser_fallback or "auto").lower() in {"0", "off", "false", "disabled"}:
+            return False
+        if (self.settings.browser_fallback or "auto").lower() in {"1", "on", "true", "always"}:
+            return page.status == "ok"
         lower = page.text.lower()
+        lower_html = (page.html or "").lower()
         return page.status == "ok" and (
             len(page.text) < 350
             or "enable javascript" in lower
             or "javascript is disabled" in lower
             or ("loading" in lower and len(page.links) < 3)
+            or (len(page.text) < 1500 and any(token in lower_html for token in ["__next", "app-root", "data-reactroot", "window.__initial_state__"]))
         )
 
     async def _fetch_with_playwright(self, url: str) -> FetchedPage | None:
@@ -76,13 +82,41 @@ class PageFetcher:
             async with async_playwright() as p:
                 browser = await p.chromium.launch(headless=True)
                 page = await browser.new_page()
-                await page.goto(url, wait_until="networkidle", timeout=int(self.settings.fetch_timeout_seconds * 1000))
+                await page.goto(url, wait_until="networkidle", timeout=int(self.settings.max_render_seconds * 1000))
+                await self._click_high_value_controls(page)
                 html = await page.content()
                 final_url = page.url
                 await browser.close()
-            return self._page_from_html(url, final_url, 200, html)
+            rendered = self._page_from_html(url, final_url, 200, html)
+            rendered.rendered = True
+            rendered.render_method = "playwright"
+            return rendered
         except Exception:
             return None
+
+    async def _click_high_value_controls(self, page) -> None:
+        positive = ["view more", "詳細", "もっと見る", "インターン", "募集", "エンジニア", "職種", "program", "course"]
+        negative = ["login", "ログイン", "sign in", "submit", "送信", "apply", "応募", "entry", "エントリー", "register", "会員登録"]
+        clicked = 0
+        controls = await page.locator("button, [role=button], [aria-controls], [data-toggle], [data-tab]").all()
+        for control in controls[:80]:
+            if clicked >= self.settings.max_interactions_per_page:
+                break
+            try:
+                text = (await control.inner_text(timeout=500)).strip()
+            except Exception:
+                continue
+            lower = text.lower()
+            if not text or any(token in lower for token in negative):
+                continue
+            if not any(token.lower() in lower for token in positive):
+                continue
+            try:
+                await control.click(timeout=1000)
+                clicked += 1
+                await page.wait_for_timeout(250)
+            except Exception:
+                continue
 
 
 def extract_links(html: str, base_url: str) -> list[ExtractedLink]:
@@ -108,6 +142,18 @@ def extract_links(html: str, base_url: str) -> list[ExtractedLink]:
         for raw_url in _urls_from_onclick(onclick):
             add_link(raw_url, text)
     return list(unique.values())
+
+
+def _looks_login_required_page(lower_text: str, final_url: str) -> bool:
+    if "login required" in lower_text or "authentication required" in lower_text:
+        return True
+    login_only_url = any(token in (final_url or "").lower() for token in ["/login", "/signin", "/sign-in", "/mypage"])
+    if not login_only_url:
+        return False
+    text_len = len(lower_text or "")
+    if text_len > 2500:
+        return False
+    return any(token in lower_text for token in ["sign in", "ログイン", "会員登録", "authentication"])
 
 
 def _urls_from_onclick(onclick: str) -> list[str]:

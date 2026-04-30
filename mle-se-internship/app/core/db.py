@@ -131,6 +131,46 @@ class Database:
                     confidence REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS crawl_page_digests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    rendered INTEGER NOT NULL,
+                    render_method TEXT NOT NULL,
+                    block_count INTEGER NOT NULL,
+                    link_count INTEGER NOT NULL,
+                    action_count INTEGER NOT NULL,
+                    top_blocks_json TEXT NOT NULL,
+                    top_links_json TEXT NOT NULL,
+                    open_signals_json TEXT NOT NULL,
+                    closed_signals_json TEXT NOT NULL,
+                    noise_removed_json TEXT NOT NULL,
+                    uncertainties_json TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS crawl_frontier_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL,
+                    from_url TEXT NOT NULL,
+                    to_url TEXT NOT NULL,
+                    link_text TEXT NOT NULL,
+                    priority REAL NOT NULL,
+                    accepted INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    depth INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS crawl_retry_attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    trigger TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    queued_urls_json TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS crawl_debug_summaries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     run_id INTEGER NOT NULL UNIQUE,
@@ -138,7 +178,8 @@ class Database:
                     open_signals_json TEXT NOT NULL,
                     close_signals_json TEXT NOT NULL,
                     frontier_left_json TEXT NOT NULL,
-                    verifier_notes_json TEXT NOT NULL
+                    verifier_notes_json TEXT NOT NULL,
+                    termination_reason TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS job_status_events (
@@ -152,14 +193,21 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_crawl_page_visits_run_id ON crawl_page_visits(run_id);
                 CREATE INDEX IF NOT EXISTS idx_crawl_link_decisions_run_id ON crawl_link_decisions(run_id);
                 CREATE INDEX IF NOT EXISTS idx_crawl_job_candidates_run_id ON crawl_job_candidates(run_id);
+                CREATE INDEX IF NOT EXISTS idx_crawl_page_digests_run_id ON crawl_page_digests(run_id);
+                CREATE INDEX IF NOT EXISTS idx_crawl_frontier_events_run_id ON crawl_frontier_events(run_id);
+                CREATE INDEX IF NOT EXISTS idx_crawl_retry_attempts_run_id ON crawl_retry_attempts(run_id);
                 CREATE INDEX IF NOT EXISTS idx_crawl_runs_source_id ON crawl_runs(source_id);
                 """
             )
+            _ensure_column(conn, "crawl_debug_summaries", "termination_reason", "TEXT NOT NULL DEFAULT ''")
 
     def reset(self) -> dict[str, int]:
         tables = [
             "job_status_events",
             "crawl_debug_summaries",
+            "crawl_retry_attempts",
+            "crawl_frontier_events",
+            "crawl_page_digests",
             "crawl_job_candidates",
             "crawl_link_decisions",
             "crawl_page_visits",
@@ -269,6 +317,32 @@ class Database:
             )
             row = conn.execute("SELECT id FROM confirmed_sources WHERE start_url = ?", (start_url,)).fetchone()
         return int(row["id"])
+
+    def seed_test_sources(self) -> list[int]:
+        seeds = [
+            ("Rakuten", "Rakuten", "https://global.rakuten.com/corp/careers/graduates/recruit_engineer/"),
+            ("NRI", "野村総合研究所 (NRI)", "https://working.nri.co.jp/recruit/2028/"),
+            ("Mercari", "Mercari", "https://careers.mercari.com/en/new-graduates/"),
+            ("Preferred Networks", "Preferred Networks", "https://www.preferred.jp/en/careers/internship"),
+            ("Sony Japan", "Sony Japan", "https://www.sony.com/en/SonyInfo/Careers/japan/"),
+        ]
+        ids: list[int] = []
+        for query, canonical, url in seeds:
+            ids.append(
+                self.confirm_source(
+                    query,
+                    canonical,
+                    SourceCandidate(
+                        url=url,
+                        title=f"{canonical} official recruiting test source",
+                        snippet="Official test source for evidence-driven agent smoke tests.",
+                        source_type="official_recruiting_page",
+                        confidence=0.95,
+                        reason="Seeded official test source.",
+                    ),
+                )
+            )
+        return ids
 
     def set_source_enabled(self, source_id: int, enabled: bool) -> None:
         with self.connect() as conn:
@@ -445,11 +519,71 @@ class Database:
                     candidate.confidence,
                 ),
             )
+        for digest in debug.digests:
+            conn.execute(
+                """
+                INSERT INTO crawl_page_digests
+                (run_id, url, rendered, render_method, block_count, link_count, action_count,
+                 top_blocks_json, top_links_json, open_signals_json, closed_signals_json,
+                 noise_removed_json, uncertainties_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    digest.url,
+                    int(digest.rendered),
+                    digest.render_method,
+                    digest.block_count,
+                    digest.link_count,
+                    digest.action_count,
+                    digest.top_blocks_json,
+                    digest.top_links_json,
+                    digest.open_signals_json,
+                    digest.closed_signals_json,
+                    digest.noise_removed_json,
+                    digest.uncertainties_json,
+                ),
+            )
+        for event in debug.frontier_events:
+            conn.execute(
+                """
+                INSERT INTO crawl_frontier_events
+                (run_id, from_url, to_url, link_text, priority, accepted, reason, event_type, depth)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    event.from_url,
+                    event.to_url,
+                    event.link_text,
+                    event.priority,
+                    int(event.accepted),
+                    event.reason,
+                    event.event_type,
+                    event.depth,
+                ),
+            )
+        for retry in debug.retry_attempts:
+            conn.execute(
+                """
+                INSERT INTO crawl_retry_attempts
+                (run_id, attempt, trigger, action, reason, queued_urls_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    retry.attempt,
+                    retry.trigger,
+                    retry.action,
+                    retry.reason,
+                    json.dumps(retry.queued_urls, ensure_ascii=False),
+                ),
+            )
         conn.execute(
             """
             INSERT INTO crawl_debug_summaries
-            (run_id, why_no_jobs, open_signals_json, close_signals_json, frontier_left_json, verifier_notes_json)
-            VALUES (?, ?, ?, ?, ?, ?)
+            (run_id, why_no_jobs, open_signals_json, close_signals_json, frontier_left_json, verifier_notes_json, termination_reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
@@ -458,6 +592,7 @@ class Database:
                 json.dumps(debug.close_signals, ensure_ascii=False),
                 json.dumps([item.model_dump() for item in debug.frontier_left], ensure_ascii=False),
                 json.dumps(debug.verifier_notes, ensure_ascii=False),
+                debug.termination_reason,
             ),
         )
 
@@ -530,6 +665,9 @@ class Database:
                 (run_id,),
             ).fetchall()
             job_candidates = conn.execute("SELECT * FROM crawl_job_candidates WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+            digests = conn.execute("SELECT * FROM crawl_page_digests WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+            frontier_events = conn.execute("SELECT * FROM crawl_frontier_events WHERE run_id = ? ORDER BY id LIMIT 800", (run_id,)).fetchall()
+            retry_attempts = conn.execute("SELECT * FROM crawl_retry_attempts WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
             debug = conn.execute("SELECT * FROM crawl_debug_summaries WHERE run_id = ?", (run_id,)).fetchone()
 
         item = dict(row)
@@ -539,13 +677,18 @@ class Database:
         item["page_visits"] = [dict(visit) for visit in page_visits]
         item["link_decisions"] = [dict(link) for link in link_decisions]
         item["job_candidates"] = [_job_candidate_row(candidate) for candidate in job_candidates]
+        item["digests"] = [_digest_row(digest) for digest in digests]
+        item["frontier_events"] = [dict(event) for event in frontier_events]
+        item["retry_attempts"] = [_retry_row(retry) for retry in retry_attempts]
         if debug:
+            verifier_notes = json.loads(debug["verifier_notes_json"])
             item["debug"] = {
                 "why_no_jobs": debug["why_no_jobs"],
                 "open_signals": json.loads(debug["open_signals_json"]),
                 "close_signals": json.loads(debug["close_signals_json"]),
                 "frontier_left": json.loads(debug["frontier_left_json"]),
-                "verifier_notes": json.loads(debug["verifier_notes_json"]),
+                "verifier_notes": verifier_notes,
+                "termination_reason": debug["termination_reason"] if "termination_reason" in debug.keys() else "",
             }
         else:
             item["debug"] = {"why_no_jobs": "", "open_signals": [], "close_signals": [], "frontier_left": [], "verifier_notes": []}
@@ -571,9 +714,42 @@ class Database:
 
 def _job_key(job: JobOpening) -> str:
     apply_url = normalize_url(job.apply_url or job.source_url)
+    if _looks_like_generic_apply_url(apply_url):
+        return "|".join(
+            [
+                "generic-apply",
+                job.company.lower().strip(),
+                job.title.lower().strip(),
+                job.location.lower().strip(),
+                normalize_url(job.source_url).lower(),
+            ]
+        )
     if apply_url:
         return apply_url
     return "|".join([job.company.lower(), job.title.lower(), job.location.lower()])
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
+def _looks_like_generic_apply_url(url: str) -> bool:
+    lower = (url or "").lower()
+    return any(
+        marker in lower
+        for marker in [
+            "ac.ebis.ne.jp",
+            "tr_set.php",
+            "tracking",
+            "track",
+            "redirect",
+            "login",
+            "personal",
+            "mypage",
+        ]
+    )
 
 
 def _job_row(row: sqlite3.Row) -> dict[str, object]:
@@ -585,4 +761,24 @@ def _job_row(row: sqlite3.Row) -> dict[str, object]:
 def _job_candidate_row(row: sqlite3.Row) -> dict[str, object]:
     item = dict(row)
     item["rejection_reasons"] = json.loads(row["rejection_reasons_json"])
+    return item
+
+
+def _digest_row(row: sqlite3.Row) -> dict[str, object]:
+    item = dict(row)
+    for key in [
+        "top_blocks_json",
+        "top_links_json",
+        "open_signals_json",
+        "closed_signals_json",
+        "noise_removed_json",
+        "uncertainties_json",
+    ]:
+        item[key.removesuffix("_json")] = json.loads(row[key])
+    return item
+
+
+def _retry_row(row: sqlite3.Row) -> dict[str, object]:
+    item = dict(row)
+    item["queued_urls"] = json.loads(row["queued_urls_json"])
     return item

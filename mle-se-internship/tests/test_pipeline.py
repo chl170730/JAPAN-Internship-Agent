@@ -4,8 +4,8 @@ import asyncio
 
 from app.core.db import Database
 from app.core.decision import DecisionEngine
-from app.core.models import ExtractedLink, FetchedPage, JobOpening, PageClassification, SearchResult, SelectedLink
-from app.core.pipeline import InternshipSearchPipeline
+from app.core.models import ExtractedLink, FetchedPage, JobOpening, PageClassification, SearchOutcome, SearchResult, SelectedLink
+from app.core.pipeline import InternshipSearchPipeline, _dedupe_jobs
 
 
 class FakeSearch:
@@ -145,6 +145,73 @@ class MixedIndexDecision(DecisionEngine):
         ]
 
 
+class InternshipProgramDetailFetcher:
+    async def fetch(self, url):
+        if url.endswith("/recruit_engineer/"):
+            return FetchedPage(
+                url=url,
+                final_url=url,
+                title="エンジニア職 | 新卒採用",
+                text="2028年入社向け 夏のインターンシップを2種類ご用意しています。",
+                links=[
+                    ExtractedLink(
+                        url="https://corp.example.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/",
+                        text="エンジニア職 募集中 Rakuten TECH Camp 2028年入社向け 長期インターンシップ",
+                    )
+                ],
+            )
+        return FetchedPage(
+            url=url,
+            final_url=url,
+            title="Rakuten TECH Camp",
+            text="Rakuten TECH Camp 2026 2028卒 長期インターンシップ Tokyo Japan Software Engineer AI/ML Engineer 募集期間 エントリー Python",
+            links=[],
+        )
+
+
+class InternshipProgramDetailDecision(DecisionEngine):
+    async def classify_page(self, company, page):
+        return PageClassification(
+            page_type="internship_program",
+            has_target_info=True,
+            should_continue=True,
+            recommended_action="select_next_links",
+            confidence=0.9,
+            evidence_text=page.text[:240],
+        )
+
+    async def select_links(self, company, page, links):
+        if page.final_url.endswith("/recruit_engineer/"):
+            return [
+                SelectedLink(
+                    url="https://corp.example.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/",
+                    score=0.95,
+                    reason="event detail",
+                )
+            ]
+        return []
+
+    async def extract_jobs(self, company, page):
+        if not page.final_url.endswith("/rakuten-tech-camp-2028joiners/"):
+            return []
+        return [
+            JobOpening(
+                company=company,
+                title="Rakuten TECH Camp 2026（長期インターンシップ）",
+                location="Tokyo, Japan",
+                category="MLE",
+                tags=["MLE", "SE"],
+                status="open",
+                source_url=page.final_url,
+                apply_url=page.final_url,
+                summary="Long-term engineering internship",
+                skills_requirements="Python, AI/ML",
+                evidence_text=page.text,
+                confidence=0.9,
+            )
+        ]
+
+
 def test_resolve_confirm_and_crawl(tmp_path) -> None:
     asyncio.run(_run_resolve_confirm_and_crawl(tmp_path))
 
@@ -194,3 +261,96 @@ async def _run_rejected_job_detail_candidate_does_not_stop_link_frontier(tmp_pat
     ]
     assert outcome.jobs[0].title == "Rakuten TECH Camp 2026（長期インターンシップ）"
     assert any(not candidate.accepted and candidate.title == "採用情報" for candidate in outcome.debug_report.job_candidates)
+
+
+def test_internship_program_detail_pages_are_extracted_and_can_still_continue(tmp_path) -> None:
+    asyncio.run(_run_internship_program_detail_pages_are_extracted_and_can_still_continue(tmp_path))
+
+
+async def _run_internship_program_detail_pages_are_extracted_and_can_still_continue(tmp_path) -> None:
+    db = Database(tmp_path / "test.db")
+    db.init()
+    pipeline = InternshipSearchPipeline(db, decisions=InternshipProgramDetailDecision(), fetcher=InternshipProgramDetailFetcher())
+
+    outcome = await pipeline.search_company_jobs("Rakuten", "https://corp.example.co.jp/careers/graduates/recruit_engineer/")
+
+    assert outcome.status == "found_openings"
+    assert outcome.checked_urls == [
+        "https://corp.example.co.jp/careers/graduates/recruit_engineer/",
+        "https://corp.example.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/",
+    ]
+    assert outcome.jobs[0].title == "Rakuten TECH Camp 2026（長期インターンシップ）"
+    assert any(candidate.accepted and candidate.title == "Rakuten TECH Camp 2026（長期インターンシップ）" for candidate in outcome.debug_report.job_candidates)
+
+
+def test_dedupe_keeps_distinct_jobs_that_share_generic_apply_tracking_url() -> None:
+    shared_apply = "https://ac.ebis.ne.jp/tr_set.php?argument=ZMhPE4GP&ai=rgp_mno_005032"
+    jobs = [
+        JobOpening(
+            company="Rakuten",
+            title="夏の陣 短期インターンシップ",
+            location="Tokyo, Japan",
+            category="SE",
+            status="open",
+            source_url="https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/",
+            apply_url=shared_apply,
+            evidence_text="インターンシップ 募集期間 エントリー Tokyo Japan Software Engineer",
+            confidence=0.95,
+        ),
+        JobOpening(
+            company="Rakuten",
+            title="Rakuten TECH Camp 長期インターンシップ",
+            location="Tokyo, Japan",
+            category="SE",
+            status="open",
+            source_url="https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/",
+            apply_url=shared_apply,
+            evidence_text="長期インターンシップ 募集期間 エントリー Tokyo Japan Software Engineer",
+            confidence=0.95,
+        ),
+    ]
+
+    assert [job.title for job in _dedupe_jobs(jobs)] == [
+        "夏の陣 短期インターンシップ",
+        "Rakuten TECH Camp 長期インターンシップ",
+    ]
+
+
+def test_database_keeps_distinct_jobs_that_share_generic_apply_tracking_url(tmp_path) -> None:
+    db = Database(tmp_path / "test.db")
+    db.init()
+    shared_apply = "https://ac.ebis.ne.jp/tr_set.php?argument=ZMhPE4GP&ai=rgp_mno_005032"
+    outcome = SearchOutcome(
+        company="Rakuten",
+        status="found_openings",
+        checked_urls=["https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/"],
+        jobs=[
+            JobOpening(
+                company="Rakuten",
+                title="夏の陣 短期インターンシップ",
+                location="Tokyo, Japan",
+                category="SE",
+                status="open",
+                source_url="https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/",
+                apply_url=shared_apply,
+                evidence_text="インターンシップ 募集期間 エントリー Tokyo Japan Software Engineer",
+                confidence=0.95,
+            ),
+            JobOpening(
+                company="Rakuten",
+                title="Rakuten TECH Camp 長期インターンシップ",
+                location="Tokyo, Japan",
+                category="SE",
+                status="open",
+                source_url="https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/",
+                apply_url=shared_apply,
+                evidence_text="長期インターンシップ 募集期間 エントリー Tokyo Japan Software Engineer",
+                confidence=0.95,
+            ),
+        ],
+    )
+
+    db.save_outcome(99, outcome)
+
+    saved = db.list_jobs(company="Rakuten")
+    assert sorted(job["title"] for job in saved) == ["Rakuten TECH Camp 長期インターンシップ", "夏の陣 短期インターンシップ"]

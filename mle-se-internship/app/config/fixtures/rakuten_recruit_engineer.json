@@ -1,0 +1,45 @@
+{
+  "id": "rakuten_recruit_engineer",
+  "company": "Rakuten",
+  "description": "Simulated PageFetcher output for Rakuten engineer new-graduate recruiting page with 2028 internship blocks.",
+  "page": {
+    "url": "https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/",
+    "final_url": "https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/",
+    "status": "ok",
+    "http_status": 200,
+    "title": "エンジニア職 | 新卒採用 | 楽天グループ株式会社",
+    "text": "楽天グループ株式会社 エンジニア新卒採用 こちらは エンジニア職 の募集ページです。2028年入社向け 夏のインターンシップを2種類ご用意しております。夏の陣 短期インターンシップ 募集期間 第1期 2026年4月3日 9:00 AM から 2026年5月7日 9:00 AM まで。対象 2028年入社予定の学生。開発、プロダクト、サービス改善、ソフトウェアエンジニアリングを体験できます。詳細はこちら。Rakuten TECH Camp 長期インターンシップ 募集期間 第1期 2026年4月24日 9:00 AM から 2026年5月7日 9:00 AM まで。勤務地 東京 またはオンライン。Software Engineer、Backend、Frontend、Platform、AI、Data、Machine Learning、Python、Java、Go、JavaScript、TypeScript などの技術領域があります。エントリーはこちら。2027年入社向けイベントは募集終了しました。過去募集ポジション Software Engineer AI/ML エンジニア。社員インタビュー、ニュース、会社情報、プライバシーポリシー。",
+    "html": "",
+    "links": [
+      {
+        "url": "https://corp.rakuten.co.jp/careers/graduates/event/natsunojin-2028joiners/",
+        "text": "夏の陣 詳細はこちら 短期インターンシップ 2028年入社向け エンジニア職"
+      },
+      {
+        "url": "https://corp.rakuten.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/",
+        "text": "Rakuten TECH Camp 詳細はこちら 長期インターンシップ Software Engineer 2028年入社向け"
+      },
+      {
+        "url": "https://corp.rakuten.co.jp/careers/topics/engineer-interview/",
+        "text": "社員インタビュー エンジニア"
+      },
+      {
+        "url": "https://corp.rakuten.co.jp/news/update/",
+        "text": "ニュース"
+      }
+    ],
+    "error": ""
+  },
+  "expected": {
+    "classification_page_type": "internship_program",
+    "recommended_action": "select_next_links",
+    "must_select_urls": [
+      "https://corp.rakuten.co.jp/careers/graduates/event/natsunojin-2028joiners/",
+      "https://corp.rakuten.co.jp/careers/graduates/event/rakuten-tech-camp-2028joiners/"
+    ],
+    "must_not_select_url_fragments": [
+      "/news/",
+      "/topics/"
+    ]
+  }
+}

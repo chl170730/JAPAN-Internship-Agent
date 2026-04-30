@@ -31,3 +31,21 @@ def test_course_index_extracts_technical_courses_and_skips_consulting() -> None:
     ]
     assert result.rejected[0].title == "経営戦略コンサルティングコース"
     assert result.rejected[0].rejection_reasons == ["non-technical consulting course"]
+
+
+def test_course_index_does_not_run_on_rakuten_engineer_parent_page() -> None:
+    page = FetchedPage(
+        url="https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/",
+        final_url="https://corp.rakuten.co.jp/careers/graduates/recruit_engineer/",
+        title="エンジニア職 | 新卒採用 | 楽天グループ株式会社",
+        text="""
+        2028年入社向け 夏のインターンシップ Rakuten TECH Camp 長期インターンシップ
+        セキュリティ プライバシー 責任あるAI 採用情報 中途採用 新卒採用 イベント情報
+        """,
+    )
+
+    result = CourseIndexExtractor().extract("Rakuten", page)
+
+    assert not result.used
+    assert result.jobs == []
+    assert result.notes == ["course_index_fallback_skipped: page does not look like an internship course index"]
